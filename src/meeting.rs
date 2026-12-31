@@ -4,12 +4,28 @@
 //! The sound comes first and the text behind it. Each track has its thread, which cuts the sound
 //! into pieces (`cut`) and puts each piece on the disk as soon as it closes; one thread decodes
 //! the pieces in the order they closed, with the engine kept loaded for the length of the meeting
-//! (`server`), writes each as a turn, then erases its sound. A busy machine falls behind, and
+//! (`server`), writes each as its turns, then erases its sound. A busy machine falls behind, and
 //! catches up.
+//!
+//! # The voices
+//!
+//! The microphone is `Me` (voice 0); the track that holds several people, the computer's (the
+//! microphone's with `room`), has its voices told apart (`voices`): once a piece of it is decoded,
+//! it is given to the model, each word goes to the voice that speaks in its middle, and the piece
+//! is written as one turn per voice, in the order they spoke. The voices are numbered from 1 in
+//! the order they are first written, after the highest number the meeting has; with `room` the
+//! computer is one voice more, numbered when it is first written. Nothing of a voice is kept but
+//! its number: a model started again (after a crash of it or of the daemon) gives new numbers.
+//! A piece of that track written more than a minute after it closed (the time held back by a
+//! dictation, a failing engine or what a crash left not counted) means the machine does not
+//! keep up: its voices are not told apart for the rest of the meeting. On loudspeakers the
+//! microphone hears the others again: what the computer played at the same time is taken out
+//! of it (`echo`) before it is cut. The model and the canceller run in processes of their own
+//! (`helper`).
 //!
 //! The meeting is a thing of its own beside the dictation (`daemon::Core`). They meet in one
 //! place: while a dictation listens, the microphone track hears silence, and while a dictation
-//! runs, nothing is decoded.
+//! runs, nothing is decoded, the voices neither.
 //!
 //! # What it survives
 //!
@@ -42,8 +58,7 @@
 //!   it is paused (`paused_at`: a pause has no sound to date it), resumed, stopped (`stopped_at`)
 //!   or cut (`cut`, and its last sound as `stopped_at`).
 //! - `alive`: the time, rewritten every second while the meeting goes on, not synced.
-//! - `mic/` and `computer/`, one per track; the voice of `mic` is 0 (`Me`), none with `room`; the
-//!   voice of `computer` is 1.
+//! - `mic/` and `computer/`, one per track.
 //! - in each, `<ms>.open`: the piece being recorded, as it grows; `<ms>.pcm`: a closed piece, not
 //!   yet written. Raw 16 kHz mono signed 16-bit little-endian; `<ms>` is the wall-clock time of its
 //!   first sample, in milliseconds since the Unix epoch, and its length gives its end. A `.pcm`
