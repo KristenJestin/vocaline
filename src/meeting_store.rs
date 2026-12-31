@@ -322,6 +322,8 @@ impl Store {
         // FULL: a write that returned is on the disk, so it survives the power going.
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", true)?;
+        // What is deleted is overwritten, not only forgotten: these are people's words.
+        connection.pragma_update(None, "secure_delete", true)?;
         let mut store = Store { connection };
         store.migrate(steps)?;
         Ok(store)
@@ -629,6 +631,10 @@ impl Store {
         tx.execute("DELETE FROM meeting WHERE id = ?1", [meeting])?;
         tx.execute(DROP_UNNAMED_PEOPLE, [])?;
         tx.commit()?;
+        // The words are still in the -wal file until it is emptied. A reader in the way only
+        // puts that off to the next checkpoint: the meeting is deleted all the same.
+        self.connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         Ok(audio_path.map(PathBuf::from))
     }
 }

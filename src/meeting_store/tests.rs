@@ -658,6 +658,27 @@ fn a_person_only_the_deleted_meeting_named_goes_and_one_named_elsewhere_stays() 
 }
 
 #[test]
+fn the_words_of_a_deleted_meeting_are_not_left_in_the_files() {
+    let (mut store, path) = store("erased");
+    let meeting = store.start_meeting("Planning", T0).unwrap();
+    for _ in 0..200 {
+        store.add_turn(meeting, &say(T0, "unmistakable")).unwrap();
+    }
+    store.end_meeting(meeting, T0 + 1, Ending::Done).unwrap();
+    let held = |path: &Path| {
+        let mut wal = path.to_path_buf().into_os_string();
+        wal.push("-wal");
+        [path, Path::new(&wal)].iter().any(|file| {
+            let bytes = std::fs::read(file).unwrap_or_default();
+            bytes.windows(12).any(|w| w == b"unmistakable")
+        })
+    };
+    assert!(held(&path));
+    store.delete_meeting(meeting).unwrap();
+    assert!(!held(&path));
+}
+
+#[test]
 fn deleting_a_meeting_gives_back_the_kept_sound_to_remove() {
     let (mut store, _) = store("delete-sound");
     let (first, second) = two_meetings(&mut store);
