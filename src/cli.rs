@@ -63,6 +63,17 @@ usage: vocaline <command>
                                stop recording; what is left is written after; with --wait,
                                answer once everything is written
   meeting status [--json]      the meeting going on, and how far behind its text is
+  meeting list [--json]        the meetings, the most recent first
+  meeting read [<n>] [--after <turn>] [--from 14:00] [--to 14:10] [--last 5m] [--follow]
+               [--json]        what was said in a meeting (the one going on, otherwise the
+                               last); --after gives only what is written after that turn, with
+                               no hole and no repeat: how a program goes on from where it was
+  meeting export [<n>] [<path>]
+                               write a meeting as a Markdown file; with no path, a new file
+                               in the current folder named after its date and title
+  meeting name <voice> <name> [--meeting <n>]
+                               give a voice of a meeting the name of a person
+  meeting delete <n>           delete a meeting that is over: its text, its voices, its sound
   setup                        download the model and the VAD model the configuration names,
                                if they are missing; their size is shown first
   --version                    print the version and the commit it was built from";

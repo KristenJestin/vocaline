@@ -7,6 +7,7 @@ mod events;
 mod media;
 mod meeting;
 mod meeting_cli;
+mod meeting_read;
 mod meeting_store;
 mod output;
 mod phrases;
