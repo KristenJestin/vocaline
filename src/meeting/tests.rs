@@ -1,3 +1,4 @@
+use super::server::Word;
 use super::*;
 use crate::daemon::{self, Command};
 use crate::engine::{Engine, EngineEvent, EngineInput, Sink};
@@ -223,7 +224,7 @@ impl Transcriber for FakeEngine {
 }
 
 impl Server for FakeServer {
-    fn transcribe(&mut self, pcm: &[i16]) -> io::Result<String> {
+    fn transcribe(&mut self, pcm: &[i16]) -> io::Result<Heard> {
         if let Some(gate) = &self.gate {
             gate.pass();
         }
@@ -231,36 +232,174 @@ impl Server for FakeServer {
         if self.hang {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer"));
         }
-        let text = hear(pcm);
-        if self.dies_on.is_some_and(|word| text.contains(word)) {
+        let heard = hear(pcm);
+        if self.dies_on.is_some_and(|word| heard.text.contains(word)) {
             return Err(io::Error::new(io::ErrorKind::ConnectionReset, "died"));
         }
         self.answered += 1;
         if self.tired_after.is_some_and(|n| self.answered > n) {
-            return Ok(String::new());
+            return Ok(Heard::default());
         }
-        Ok(text)
+        Ok(heard)
     }
 }
 
-/// The words of `word` in a sound, one per run of the same loudness.
-fn hear(pcm: &[i16]) -> String {
-    let mut words = Vec::new();
+/// The word a frame of 10 ms says, by its loudness; 0 is none.
+fn loudness(frame: &[i16]) -> usize {
+    let loudest = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    ((loudest + 500) / 1000) as usize
+}
+
+/// The words of `word` in a sound, one per run of the same loudness, with their times.
+fn hear(pcm: &[i16]) -> Heard {
+    let mut words: Vec<Word> = Vec::new();
     let mut last = 0;
-    for frame in pcm.chunks(S / 100) {
-        let loudest = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-        let k = ((loudest + 500) / 1000) as usize;
-        if k != 0 && k != last {
-            words.push(WORDS[k]);
+    for (i, frame) in pcm.chunks(S / 100).enumerate() {
+        let k = loudness(frame);
+        let at = i as i64 * 10;
+        if k != 0 && k == last {
+            words.last_mut().expect("a word going on").end = at + 10;
+        } else if k != 0 {
+            words.push(Word {
+                text: WORDS[k].into(),
+                start: at,
+                end: at + 10,
+            });
         }
         last = k;
     }
-    words.join(" ")
+    let text: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+    Heard {
+        text: text.join(" "),
+        words,
+    }
 }
 
 impl Drop for FakeServer {
     fn drop(&mut self) {
         self.loaded.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Tells the voices apart by the word: each word is said by its voices (`said_by`), voice 0
+/// when not given. Its rows come 1.07 s behind what it was given, as the model's do.
+#[derive(Default)]
+struct FakeVoices {
+    said_by: Vec<(&'static str, Vec<(usize, f32)>)>,
+    missing: bool,
+    /// A session fails once it has been given this many pieces.
+    fails_after: Option<usize>,
+    started: AtomicUsize,
+    /// The sessions alive.
+    running: Arc<AtomicUsize>,
+}
+
+impl FakeVoices {
+    fn saying(said_by: &[(&'static str, usize)]) -> FakeVoices {
+        FakeVoices {
+            said_by: said_by
+                .iter()
+                .map(|&(word, voice)| (word, vec![(voice, 0.9)]))
+                .collect(),
+            ..FakeVoices::default()
+        }
+    }
+}
+
+struct FakeVoicesSession {
+    said_by: Vec<(&'static str, Vec<(usize, f32)>)>,
+    fails_after: Option<usize>,
+    pushes: usize,
+    pushed: usize,
+    rows: Vec<Vec<f32>>,
+    given: usize,
+    running: Arc<AtomicUsize>,
+}
+
+impl Diarizer for FakeVoices {
+    fn check(&self) -> Result<(), String> {
+        if self.missing {
+            return Err("the voice model is missing: `vocaline setup` fetches it".into());
+        }
+        Ok(())
+    }
+
+    fn start(&self) -> io::Result<Box<dyn Session>> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        self.running.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeVoicesSession {
+            said_by: self.said_by.clone(),
+            fails_after: self.fails_after,
+            pushes: 0,
+            pushed: 0,
+            rows: Vec::new(),
+            given: 0,
+            running: Arc::clone(&self.running),
+        }))
+    }
+}
+
+impl Session for FakeVoicesSession {
+    fn push(&mut self, pcm: &[i16]) -> io::Result<Vec<Vec<f32>>> {
+        self.pushes += 1;
+        if self.fails_after.is_some_and(|n| self.pushes > n) {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "died"));
+        }
+        for frame in pcm.chunks(S / 100) {
+            let mut row = vec![0.0; 8];
+            let k = loudness(frame);
+            if k != 0 {
+                let by = self.said_by.iter().find(|(word, _)| *word == WORDS[k]);
+                for &(voice, p) in by.map_or(&vec![(0, 0.9)], |(_, by)| by) {
+                    row[voice] = p;
+                }
+            }
+            self.rows.push(row);
+        }
+        self.pushed += pcm.len();
+        let ready = self.pushed.saturating_sub(17_040) / (S / 100);
+        let given = self.rows[self.given..ready.max(self.given)].to_vec();
+        self.given = ready.max(self.given);
+        Ok(given)
+    }
+}
+
+impl Drop for FakeVoicesSession {
+    fn drop(&mut self) {
+        self.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A canceller that takes out of the microphone exactly what the computer played.
+struct Subtract;
+
+impl Canceller for Subtract {
+    fn start(&self) -> io::Result<Box<dyn Cancel>> {
+        Ok(Box::new(Subtract))
+    }
+}
+
+impl Cancel for Subtract {
+    fn cancel(&mut self, near: &mut [i16], far: &[i16]) -> io::Result<()> {
+        for (near, far) in near.iter_mut().zip(far) {
+            *near = near.wrapping_sub(*far);
+        }
+        Ok(())
+    }
+}
+
+/// A canceller that leaves the microphone as it is: a headset.
+struct Untouched;
+
+impl Canceller for Untouched {
+    fn start(&self) -> io::Result<Box<dyn Cancel>> {
+        Ok(Box::new(Untouched))
+    }
+}
+
+impl Cancel for Untouched {
+    fn cancel(&mut self, _: &mut [i16], _: &[i16]) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -316,6 +455,7 @@ struct Desk {
     mic: Arc<Source>,
     computer: Arc<Source>,
     engine: Arc<FakeEngine>,
+    voices: Arc<FakeVoices>,
     clock: Arc<FakeClock>,
     places: PathBuf,
 }
@@ -344,6 +484,8 @@ fn desk_keeping(name: &str) -> Desk {
         FakeEngine::default(),
         Arc::new(Mutex::new(State::Idle)),
         true,
+        FakeVoices::default(),
+        Arc::new(Untouched),
     )
 }
 
@@ -366,9 +508,12 @@ fn desk_with(
         engine,
         dictation,
         false,
+        FakeVoices::default(),
+        Arc::new(Untouched),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn desk_in(
     places: PathBuf,
     clock: Arc<FakeClock>,
@@ -377,13 +522,18 @@ fn desk_in(
     engine: FakeEngine,
     dictation: Arc<Mutex<State>>,
     keep_audio: bool,
+    voices: FakeVoices,
+    echo: Arc<dyn Canceller>,
 ) -> Desk {
     let (mic, computer, engine) = (Arc::new(mic), Arc::new(computer), Arc::new(engine));
+    let voices = Arc::new(voices);
     let meetings = Meetings::new(
         Ports {
             mic: mic.clone(),
             computer: computer.clone(),
             transcriber: engine.clone(),
+            voices: voices.clone(),
+            echo,
             clock: clock.clone(),
         },
         Places {
@@ -400,6 +550,7 @@ fn desk_in(
         mic,
         computer,
         engine,
+        voices,
         clock,
         places,
     }
@@ -421,6 +572,8 @@ impl Desk {
             engine,
             Arc::new(Mutex::new(State::Idle)),
             false,
+            FakeVoices::default(),
+            Arc::new(Untouched),
         );
         desk.meetings.recover();
         desk
@@ -837,28 +990,6 @@ fn the_sound_is_erased_as_it_is_written() {
 }
 
 #[test]
-fn with_room_nobody_is_me() {
-    let desk = desk(
-        "room",
-        Source::default(),
-        Source::default(),
-        FakeEngine::default(),
-    );
-    let id = desk.meetings.start("", true).unwrap().meeting;
-    desk.mic.say(&sentence("alpha"));
-    desk.mic.say(&quiet(1.0));
-    desk.computer.say(&sentence("bravo"));
-    desk.computer.say(&quiet(1.0));
-    desk.finish();
-    assert_eq!(
-        sorted(said(&desk.turns(id))),
-        [(None, "alpha".into()), (Some(1), "bravo".into())]
-    );
-    let voices = desk.store().voices(id).unwrap();
-    assert!(voices.iter().all(|v| v.number != 0), "{voices:?}");
-}
-
-#[test]
 fn a_second_start_is_refused_with_the_number_of_the_first() {
     let desk = desk(
         "second",
@@ -935,7 +1066,7 @@ fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
     assert_eq!(
         start,
         format!(
-            r#"{{"meeting":1,"title":"Planning","status":"recording","started_at":"{started}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false}}"#
+            r#"{{"meeting":1,"title":"Planning","status":"recording","started_at":"{started}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false,"voices_off":null}}"#
         )
     );
     assert!(started.ends_with(":00"), "{started}");
@@ -966,7 +1097,7 @@ fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
     assert_eq!(
         desk.meetings.answer("start"),
         format!(
-            r#"{{"meeting":2,"title":null,"status":"recording","started_at":"{}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false}}"#,
+            r#"{{"meeting":2,"title":null,"status":"recording","started_at":"{}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false,"voices_off":null}}"#,
             iso(T0 + 60_000)
         )
     );
@@ -1695,10 +1826,416 @@ fn kept_when_asked_the_whole_sound_is_played_back() {
     let mic = mulaw_wav(&kept.join("mic.wav"));
     // Four seconds said, and the silence heard between.
     assert!(mic.len() >= 4 * S, "{}", mic.len());
-    assert_eq!(hear(&mic), "alpha bravo delta");
-    assert_eq!(hear(&mulaw_wav(&kept.join("computer.wav"))), "charlie");
+    assert_eq!(hear(&mic).text, "alpha bravo delta");
+    assert_eq!(hear(&mulaw_wav(&kept.join("computer.wav"))).text, "charlie");
     assert!(
         !desk.sound(id).exists(),
         "the pieces are erased all the same"
     );
+}
+
+// The voices (#68). In a meeting with a headset the sound of the computer holds the others,
+// told apart; the microphone is `Me`.
+
+/// A desk whose voices are told by `voices`, and whose microphone goes through `echo`.
+fn desk_voiced(name: &str, voices: FakeVoices, echo: Arc<dyn Canceller>) -> Desk {
+    let places = folder(name);
+    std::fs::create_dir_all(&places).unwrap();
+    std::fs::write(places.join("vocabulary.txt"), "").unwrap();
+    desk_in(
+        places,
+        Arc::new(FakeClock::default()),
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+        Arc::new(Mutex::new(State::Idle)),
+        false,
+        voices,
+        echo,
+    )
+}
+
+/// The speech turns in the order they were written, with the number of their voice.
+fn in_order(turns: &[Turn]) -> Vec<(Option<i64>, String)> {
+    turns
+        .iter()
+        .filter(|t| t.kind == Kind::Speech)
+        .map(|t| (t.voice, t.text.clone()))
+        .collect()
+}
+
+fn voiced(pairs: &[(i64, &str)]) -> Vec<(Option<i64>, String)> {
+    pairs
+        .iter()
+        .map(|&(voice, text)| (Some(voice), text.to_string()))
+        .collect()
+}
+
+#[test]
+fn three_voices_on_one_track_are_numbered_in_the_order_they_first_speak() {
+    let voices = FakeVoices::saying(&[
+        ("alpha", 2),
+        ("bravo", 2),
+        ("charlie", 0),
+        ("delta", 0),
+        ("echo", 5),
+        ("foxtrot", 5),
+        ("golf", 2),
+    ]);
+    let desk = desk_voiced("three", voices, Arc::new(Untouched));
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("hotel"));
+    desk.mic.say(&quiet(1.0));
+    // Three people one after the other, in one piece, then the first again on their own.
+    let mut theirs = sentence("alpha bravo");
+    theirs.extend(quiet(0.3));
+    theirs.extend(sentence("charlie delta"));
+    theirs.extend(quiet(0.3));
+    theirs.extend(sentence("echo foxtrot"));
+    theirs.extend(quiet(1.5));
+    theirs.extend(sentence("golf"));
+    theirs.extend(quiet(1.0));
+    desk.computer.say(&theirs);
+    desk.finish();
+    let turns = desk.turns(id);
+    let theirs: Vec<_> = in_order(&turns)
+        .into_iter()
+        .filter(|(voice, _)| *voice != Some(0))
+        .collect();
+    assert_eq!(
+        theirs,
+        voiced(&[
+            (1, "alpha bravo"),
+            (2, "charlie delta"),
+            (3, "echo foxtrot"),
+            (1, "golf")
+        ])
+    );
+    assert!(said(&turns).contains(&(Some(0), "hotel".into())));
+    // Each begins where its words do, and ends where the next one begins.
+    let speech: Vec<&Turn> = turns
+        .iter()
+        .filter(|t| t.kind == Kind::Speech && t.voice != Some(0))
+        .collect();
+    assert!(speech[0].ended_at == speech[1].started_at, "{speech:?}");
+    assert!(speech[1].ended_at == speech[2].started_at, "{speech:?}");
+}
+
+#[test]
+fn two_voices_at_once_each_word_is_written_once_with_the_stronger() {
+    let voices = FakeVoices {
+        said_by: vec![
+            ("alpha", vec![(0, 0.9)]),
+            ("bravo", vec![(0, 0.9)]),
+            // Both speak: the second softer.
+            ("charlie", vec![(0, 0.8), (1, 0.7)]),
+            ("delta", vec![(1, 0.6), (0, 0.9)]),
+            ("echo", vec![(1, 0.9)]),
+            ("foxtrot", vec![(1, 0.9)]),
+        ],
+        ..FakeVoices::default()
+    };
+    let desk = desk_voiced("at-once", voices, Arc::new(Untouched));
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let mut theirs = sentence("alpha bravo charlie delta echo foxtrot");
+    theirs.extend(quiet(1.0));
+    desk.computer.say(&theirs);
+    desk.finish();
+    assert_eq!(
+        in_order(&desk.turns(id)),
+        voiced(&[(1, "alpha bravo charlie delta"), (2, "echo foxtrot")])
+    );
+}
+
+#[test]
+fn a_voice_that_comes_back_after_twenty_minutes_keeps_its_number() {
+    let voices = FakeVoices::saying(&[("alpha", 3), ("bravo", 1), ("charlie", 3)]);
+    let desk = desk_voiced("twenty", voices, Arc::new(Untouched));
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let mut theirs = sentence("alpha");
+    theirs.extend(quiet(1.0));
+    theirs.extend(sentence("bravo"));
+    theirs.extend(quiet(1.0));
+    desk.computer.say(&theirs);
+    // Twenty minutes with nobody on the call.
+    desk.computer.say(&quiet(20.0 * 60.0));
+    let mut theirs = sentence("charlie");
+    theirs.extend(quiet(1.0));
+    desk.computer.say(&theirs);
+    desk.finish();
+    let turns = desk.turns(id);
+    assert_eq!(
+        in_order(&turns),
+        voiced(&[(1, "alpha"), (2, "bravo"), (1, "charlie")])
+    );
+    let last = turns.iter().find(|t| t.text == "charlie").unwrap();
+    let first = turns.iter().find(|t| t.text == "alpha").unwrap();
+    assert!(last.started_at - first.started_at >= 20 * 60_000);
+}
+
+/// What a microphone on loudspeakers hears: what is said, and the computer, both at once.
+fn on_loudspeakers(desk: &Desk, mine: &[i16], theirs: &[i16]) {
+    desk.mic.held.store(true, Ordering::SeqCst);
+    desk.computer.held.store(true, Ordering::SeqCst);
+    let length = mine.len().max(theirs.len()).div_ceil(S / 10) * (S / 10);
+    let at = |track: &[i16], i: usize| track.get(i).copied().unwrap_or(0);
+    for start in (0..length).step_by(S / 10) {
+        let played: Vec<i16> = (start..start + S / 10).map(|i| at(theirs, i)).collect();
+        let heard: Vec<i16> = (start..start + S / 10)
+            .map(|i| at(mine, i).wrapping_add(at(theirs, i)))
+            .collect();
+        // What the computer played is known before the microphone hears its echo.
+        desk.computer.say(&played);
+        desk.mic.say(&heard);
+    }
+    desk.mic.held.store(false, Ordering::SeqCst);
+    desk.computer.held.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn a_call_on_loudspeakers_writes_no_sentence_twice() {
+    let desk = desk_voiced("loudspeakers", FakeVoices::default(), Arc::new(Subtract));
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let mut theirs = quiet(0.5);
+    theirs.extend(sentence("golf hotel india"));
+    theirs.extend(quiet(3.0));
+    let mut mine = quiet(2.0);
+    // Said while they still speak, then alone.
+    mine.extend(sentence("alpha bravo"));
+    mine.extend(quiet(2.0));
+    on_loudspeakers(&desk, &mine, &theirs);
+    desk.finish();
+    assert_eq!(
+        in_order(&desk.turns(id)),
+        voiced(&[(1, "golf hotel india"), (0, "alpha bravo")])
+    );
+}
+
+#[test]
+fn with_room_the_voices_are_told_apart_on_the_microphone_mine_among_them() {
+    let voices = FakeVoices::saying(&[("alpha", 4), ("bravo", 0), ("charlie", 0)]);
+    let desk = desk_voiced("room-voices", voices, Arc::new(Untouched));
+    let id = desk.meetings.start("", true).unwrap().meeting;
+    let mut room = sentence("alpha");
+    room.extend(quiet(0.3));
+    room.extend(sentence("bravo"));
+    room.extend(quiet(1.0));
+    desk.mic.say(&room);
+    let mut theirs = sentence("charlie");
+    theirs.extend(quiet(1.0));
+    desk.computer.say(&theirs);
+    desk.finish();
+    // The computer is one voice more, numbered when it first speaks.
+    assert_eq!(
+        in_order(&desk.turns(id)),
+        voiced(&[(1, "alpha"), (2, "bravo"), (3, "charlie")])
+    );
+    let voices = desk.store().voices(id).unwrap();
+    assert!(voices.iter().all(|v| v.number != 0), "{voices:?}");
+}
+
+#[test]
+fn a_machine_too_slow_writes_the_text_without_the_voices_and_says_so() {
+    let gate = Gate::closed();
+    let places = folder("too-slow");
+    std::fs::create_dir_all(&places).unwrap();
+    std::fs::write(places.join("vocabulary.txt"), "").unwrap();
+    let desk = desk_in(
+        places,
+        Arc::new(FakeClock::default()),
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            gate: Some(Arc::clone(&gate)),
+            ..FakeEngine::default()
+        },
+        Arc::new(Mutex::new(State::Idle)),
+        false,
+        FakeVoices::default(),
+        Arc::new(Untouched),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let piece = |word| {
+        let mut said = sentence(word);
+        said.extend(quiet(1.0));
+        said
+    };
+    // The first piece is held by a slow engine; the second waits behind it for a minute.
+    desk.computer.say(&piece("alpha"));
+    desk.computer.say(&piece("bravo"));
+    desk.later(61_000);
+    gate.open();
+    desk.computer.say(&piece("charlie"));
+    wait_until("the third piece to be written", || {
+        desk.turns(id).iter().any(|t| t.text == "charlie")
+    });
+    let status = desk.meetings.status().unwrap().unwrap();
+    assert_eq!(
+        status.voices_off.as_deref(),
+        Some("this machine is too slow")
+    );
+    // The model is unloaded, and is not started again: the voices do not come and go.
+    assert_eq!(desk.voices.running.load(Ordering::SeqCst), 0);
+    desk.finish();
+    assert_eq!(
+        in_order(&desk.turns(id)),
+        [
+            (Some(1), "alpha".to_string()),
+            (None, "bravo".to_string()),
+            (None, "charlie".to_string())
+        ]
+    );
+    assert_eq!(desk.voices.started.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn nothing_of_a_voice_is_on_the_disk_once_the_meeting_is_over() {
+    let voices = FakeVoices::saying(&[("alpha", 0), ("bravo", 1)]);
+    let desk = desk_voiced("nothing-left", voices, Arc::new(Untouched));
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let mut theirs = sentence("alpha");
+    theirs.extend(quiet(0.3));
+    theirs.extend(sentence("bravo"));
+    theirs.extend(quiet(1.0));
+    desk.computer.say(&theirs);
+    desk.finish();
+    assert_eq!(in_order(&desk.turns(id)).len(), 2);
+    // The model is unloaded with the meeting, and the folder holds only the store.
+    assert_eq!(desk.voices.running.load(Ordering::SeqCst), 0);
+    let mut left: Vec<String> = std::fs::read_dir(&desk.places)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        // The store, and its journal while it is open.
+        .filter(|name| !name.starts_with("meetings.db"))
+        .collect();
+    left.sort();
+    assert_eq!(left, ["meetings", "vocabulary.txt"]);
+    assert_eq!(
+        std::fs::read_dir(desk.places.join("meetings"))
+            .unwrap()
+            .count(),
+        0
+    );
+    // The store has numbers, nothing else of a voice.
+    let voices = desk.store().voices(id).unwrap();
+    assert_eq!(
+        voices.iter().map(|v| v.number).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
+}
+
+#[test]
+fn a_word_given_to_another_voice_in_the_middle_of_a_sentence_stays_with_the_sentence() {
+    let voices = FakeVoices::saying(&[("delta", 1)]);
+    let desk = desk_voiced("stray", voices, Arc::new(Untouched));
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let mut theirs = sentence("alpha bravo charlie delta echo foxtrot");
+    theirs.extend(quiet(1.0));
+    desk.computer.say(&theirs);
+    desk.finish();
+    assert_eq!(
+        in_order(&desk.turns(id)),
+        voiced(&[(1, "alpha bravo charlie delta echo foxtrot")])
+    );
+}
+
+#[test]
+fn a_short_answer_said_on_its_own_keeps_its_own_voice() {
+    let voices = FakeVoices::saying(&[("charlie", 1)]);
+    let desk = desk_voiced("short", voices, Arc::new(Untouched));
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let mut theirs = sentence("alpha bravo");
+    theirs.extend(quiet(0.6));
+    theirs.extend(sentence("charlie"));
+    theirs.extend(quiet(0.6));
+    theirs.extend(sentence("delta echo"));
+    theirs.extend(quiet(1.0));
+    desk.computer.say(&theirs);
+    desk.finish();
+    assert_eq!(
+        in_order(&desk.turns(id)),
+        voiced(&[(1, "alpha bravo"), (2, "charlie"), (1, "delta echo")])
+    );
+}
+
+#[test]
+fn the_daemon_restarted_in_the_middle_numbers_the_voices_on_and_gives_none_to_somebody_else() {
+    let voices = FakeVoices::saying(&[("alpha", 0), ("bravo", 1)]);
+    let desk = desk_voiced("restarted", voices, Arc::new(Untouched));
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let mut theirs = sentence("alpha");
+    theirs.extend(quiet(0.3));
+    theirs.extend(sentence("bravo"));
+    theirs.extend(quiet(1.0));
+    desk.computer.say(&theirs);
+    wait_until("the voices to be written", || desk.turns(id).len() == 2);
+    desk.kill();
+    // The daemon started again: its model hears the first voice again, as its voice 0.
+    let again = desk.again(FakeEngine::default());
+    wait_until("the meeting to be taken up", || {
+        again.computer.open_now.load(Ordering::SeqCst) > 0
+    });
+    let mut theirs = sentence("charlie");
+    theirs.extend(quiet(1.0));
+    again.computer.say(&theirs);
+    again.finish();
+    assert_eq!(
+        in_order(&again.turns(id)),
+        voiced(&[(1, "alpha"), (2, "bravo"), (3, "charlie")])
+    );
+}
+
+#[test]
+fn a_voice_engine_that_dies_leaves_the_text_and_starts_again_with_new_numbers() {
+    let voices = FakeVoices {
+        fails_after: Some(1),
+        ..FakeVoices::default()
+    };
+    let desk = desk_voiced("voices-die", voices, Arc::new(Untouched));
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    for word in ["alpha", "bravo", "charlie"] {
+        let mut theirs = sentence(word);
+        theirs.extend(quiet(1.0));
+        desk.computer.say(&theirs);
+    }
+    desk.finish();
+    assert_eq!(
+        in_order(&desk.turns(id)),
+        [
+            (Some(1), "alpha".to_string()),
+            (None, "bravo".to_string()),
+            (Some(2), "charlie".to_string())
+        ]
+    );
+    assert_eq!(desk.voices.started.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn without_the_voice_model_the_meeting_is_written_with_no_voices_and_says_why() {
+    let voices = FakeVoices {
+        missing: true,
+        ..FakeVoices::default()
+    };
+    let desk = desk_voiced("no-model", voices, Arc::new(Untouched));
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    let mut theirs = sentence("bravo");
+    theirs.extend(quiet(1.0));
+    desk.computer.say(&theirs);
+    wait_until("both to be written", || desk.turns(id).len() == 2);
+    let status = desk.meetings.status().unwrap().unwrap();
+    assert!(
+        status
+            .voices_off
+            .as_deref()
+            .is_some_and(|why| why.contains("vocaline setup")),
+        "{status:?}"
+    );
+    desk.finish();
+    assert_eq!(
+        sorted(said(&desk.turns(id))),
+        [(None, "bravo".to_string()), (Some(0), "alpha".to_string())]
+    );
+    assert_eq!(desk.voices.started.load(Ordering::SeqCst), 0);
 }

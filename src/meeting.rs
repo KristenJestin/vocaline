@@ -64,9 +64,15 @@
 //! `audio_path`.
 
 mod cut;
+mod echo;
+mod helper;
 mod server;
+mod voices;
 
-pub use server::{CrispServer, Server, Transcriber};
+pub use echo::{Cancel, Canceller};
+pub use helper::{HelperEcho, HelperVoices, run_helper};
+pub use server::{CrispServer, Heard, Server, Transcriber};
+pub use voices::{Diarizer, Session};
 
 use crate::audio::{Capture, Microphone, SAMPLE_RATE};
 use crate::events::State;
@@ -84,7 +90,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long an engine that could not start, or a turn that could not be written, waits before it
 /// is tried again: the piece stays on the disk.
@@ -117,6 +123,19 @@ const BELIEVE_EMPTY_MS: i64 = 10 * 60_000;
 
 /// How often a decoding held back by a dictation looks again.
 const DICTATION_WAIT: Duration = Duration::from_millis(50);
+
+/// A piece of the track of several voices written this long after it closed (a dictation and
+/// a failing engine left out) means the machine does not keep up with the voices: #65 saw a
+/// line at most 13 s after its sentence, on a laptop on battery. Past it, the voices are not
+/// told apart for the rest of the meeting, and the text catches up.
+const TOO_SLOW_MS: i64 = 60_000;
+
+/// How long the microphone waits for what the computer played at the same time, to take its
+/// echo out: the two tracks are read apart, a little more or less late.
+const FAR_WAIT: Duration = Duration::from_millis(150);
+
+/// A canceller that failed is started again after this.
+const CANCEL_AGAIN_MS: i64 = 10_000;
 
 /// The clocks of a meeting; a test sets them by hand.
 pub trait Clock: Send + Sync {
@@ -176,6 +195,10 @@ pub struct Ports {
     /// The sound the computer plays.
     pub computer: Arc<dyn Microphone>,
     pub transcriber: Arc<dyn Transcriber>,
+    /// Tells the voices of the track that holds several people apart.
+    pub voices: Arc<dyn Diarizer>,
+    /// Takes the echo of the computer out of the microphone.
+    pub echo: Arc<dyn Canceller>,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -205,6 +228,9 @@ pub struct Report {
     pub behind_s: u64,
     /// The whole sound stays on the disk once the text is written (`[meeting] keep_audio`).
     pub keeps_sound: bool,
+    /// Why the voices are not told apart now; none while they are, or when nothing tells.
+    #[serde(default)]
+    pub voices_off: Option<String>,
 }
 
 /// The time of `ms` where the machine is, with its offset.
@@ -220,7 +246,11 @@ pub fn iso(ms: i64) -> String {
 
 impl Report {
     /// A meeting as the store has it, with `behind` samples not yet written.
-    pub fn of(meeting: &crate::meeting_store::Meeting, behind: u64) -> Report {
+    pub fn of(
+        meeting: &crate::meeting_store::Meeting,
+        behind: u64,
+        voices_off: Option<String>,
+    ) -> Report {
         Report {
             meeting: meeting.id,
             title: (!meeting.title.is_empty()).then(|| meeting.title.clone()),
@@ -230,6 +260,7 @@ impl Report {
             last: meeting.last,
             behind_s: (behind + u64::from(SAMPLE_RATE) / 2) / u64::from(SAMPLE_RATE),
             keeps_sound: meeting.audio_path.is_some(),
+            voices_off,
         }
     }
 }
@@ -251,6 +282,10 @@ struct Shared {
     changed: Condvar,
     /// A test killed this daemon: nothing more is done, as after a `kill -9`.
     dead: AtomicBool,
+    /// What the computer played lately, for the microphone to take its echo out.
+    far: Mutex<echo::Far>,
+    /// Told when more of it is known.
+    played: Condvar,
 }
 
 struct Going {
@@ -271,6 +306,11 @@ struct Going {
     holes: Vec<(i64, i64)>,
     /// The folder the whole sound is kept in, when it is.
     kept: Option<PathBuf>,
+    /// The time (`since_boot`, ms) the decoding spent held back by what is not the machine's
+    /// speed: a dictation, a failing engine, what a crash left.
+    held: i64,
+    /// Why the voices are not told apart now.
+    voices_off: Option<String>,
 }
 
 /// `meeting.json`: what the store does not say and a daemon started again needs.
@@ -299,6 +339,8 @@ struct Waiting {
     start: i64,
     end: i64,
     what: What,
+    /// When it closed (`since_boot`) and the time held back then; none for what a crash left.
+    closed: Option<(i64, i64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -335,6 +377,8 @@ impl Meetings {
                 going: Mutex::new(None),
                 changed: Condvar::new(),
                 dead: AtomicBool::new(false),
+                far: Mutex::new(echo::Far::default()),
+                played: Condvar::new(),
             }),
         }
     }
@@ -438,6 +482,8 @@ impl Meetings {
             open: [0, 0],
             holes: Vec::new(),
             kept,
+            held: 0,
+            voices_off: None,
         });
         drop(going);
         self.record(Track::Mic, Some(mic), &run, (now, since_boot));
@@ -637,6 +683,8 @@ impl Meetings {
             open: [0, 0],
             holes: Vec::new(),
             kept: left.audio_path,
+            held: 0,
+            voices_off: None,
         };
         if going.folder.exists() {
             going.save();
@@ -672,24 +720,26 @@ impl Meetings {
             .meeting(id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("there is no meeting {id}"))?;
-        let behind = self
+        let (behind, voices_off) = self
             .shared
             .going
             .lock()
             .unwrap()
             .as_ref()
             .filter(|g| g.id == id)
-            .map_or(0, |g| {
-                g.waiting
+            .map_or((0, None), |g| {
+                let behind = g
+                    .waiting
                     .iter()
                     .map(|w| match w.what {
                         What::Piece { samples, .. } => samples as u64,
                         _ => 0,
                     })
                     .sum::<u64>()
-                    + g.open.iter().sum::<u64>()
+                    + g.open.iter().sum::<u64>();
+                (behind, g.voices_off.clone())
             });
-        Ok(Report::of(&meeting, behind))
+        Ok(Report::of(&meeting, behind, voices_off))
     }
 
     /// Records a track on its own thread, until its `run` is false. `origin` is the time, on
@@ -724,6 +774,8 @@ impl Meetings {
             folder,
             segment: Segment::new(origin.0, origin.1),
             mirror: None,
+            cancel: None,
+            cancel_again: 0,
             kept: kept.and_then(|path| match open_kept(&path) {
                 Ok(file) => Some(file),
                 Err(e) => {
@@ -785,22 +837,57 @@ impl Meetings {
                 }
             }
         };
-        let voices = voices(&mut store, id, room);
+        // `Me` is the microphone with a headset; the others are numbered as they are first
+        // written, after the numbers the meeting has (a daemon started again numbers on).
+        let me = if room { None } else { store.voice(id, 0).ok() };
+        let next = store
+            .voices(id)
+            .ok()
+            .and_then(|voices| voices.iter().map(|v| v.number + 1).max())
+            .unwrap_or(1)
+            .max(1);
+        let several = if room { Track::Mic } else { Track::Computer };
+        let mut teller = voices::Teller::new(Arc::clone(&shared.ports.voices), next);
+        // With `--room`, the sound of the computer is one voice, numbered when first written.
+        let mut computer: Option<i64> = None;
         // As in a dictation: an edit is read from the next meeting on.
         let (vocabulary, _) = Vocabulary::load(&shared.places.vocabulary);
+        let clean = |text: &str| shared.fillers.drop(&vocabulary.correct(text));
         let mut engine = Loaded::new(Arc::clone(&shared.ports.transcriber));
         // How the piece in front went so far.
         let mut failed = 0;
         let mut emptied = false;
+        // Its turns, once known: a write that failed is tried again with them.
+        let mut ready: Option<Vec<NewTurn>> = None;
         while let Some(piece) = self.next_piece(id) {
+            let clock = &shared.ports.clock;
+            let began = clock.since_boot();
             // A dictation goes first.
             while *shared.dictation.lock().unwrap() != State::Idle && !self.dead() {
                 thread::sleep(DICTATION_WAIT);
             }
+            self.hold(id, clock.since_boot() - began);
             if self.dead() {
                 return;
             }
-            let voice = voices[piece.track.index()];
+            if piece.track == several
+                && let Some((closed, held)) = piece.closed
+                && teller.off(clock.since_boot()).is_none()
+            {
+                let late = clock.since_boot() - closed - (self.held(id) - held);
+                if late > TOO_SLOW_MS {
+                    eprintln!(
+                        "vocaline: meeting {id} is {} s behind: its voices are not told apart \
+                         any more, its text catches up",
+                        late / 1000
+                    );
+                    teller.too_slow();
+                }
+            }
+            let voice = match piece.track {
+                Track::Mic => me,
+                Track::Computer => computer,
+            };
             let missed = |voice| NewTurn {
                 kind: Kind::Missed,
                 started_at: piece.start,
@@ -808,16 +895,18 @@ impl Meetings {
                 voice,
                 text: String::new(),
             };
-            let turn = match &piece.what {
-                What::Hole => missed(None),
-                What::Lost => missed(voice),
-                What::Piece { path, .. } => match read_pcm(path) {
+            let turns = match (ready.take(), &piece.what) {
+                (Some(turns), _) => turns,
+                (None, What::Hole) => vec![missed(None)],
+                (None, What::Lost) => vec![missed(voice)],
+                (None, What::Piece { path, .. }) => match read_pcm(path) {
                     Err(e) => {
                         eprintln!("vocaline: a piece of meeting {id} cannot be read: {e}");
-                        missed(voice)
+                        vec![missed(voice)]
                     }
                     Ok(pcm) => {
                         let fresh = engine.server.is_none() || engine.answered == 0;
+                        let asked = clock.since_boot();
                         let server = match engine.server() {
                             Ok(server) => server,
                             Err(e) => {
@@ -825,6 +914,7 @@ impl Meetings {
                                     "vocaline: the engine of meeting {id} could not start: {e}"
                                 );
                                 thread::sleep(RETRY);
+                                self.hold(id, clock.since_boot() - asked);
                                 continue;
                             }
                         };
@@ -836,6 +926,7 @@ impl Meetings {
                         match answer {
                             Err(e) => {
                                 engine.server = None;
+                                self.hold(id, clock.since_boot() - asked);
                                 failed += 1;
                                 if failed < 2 {
                                     eprintln!(
@@ -848,11 +939,11 @@ impl Meetings {
                                     "vocaline: the engine of meeting {id} failed twice on a \
                                      piece, it is missed: {e}"
                                 );
-                                missed(voice)
+                                vec![missed(voice)]
                             }
-                            Ok(text) => {
-                                let since_boot = shared.ports.clock.since_boot();
-                                if count_words(&text) == 0 && pcm.len() >= LONG_PIECE {
+                            Ok(heard) => {
+                                let since_boot = clock.since_boot();
+                                if count_words(&heard.text) == 0 && pcm.len() >= LONG_PIECE {
                                     if !fresh && since_boot >= engine.believe_empty_until {
                                         // The engine may have gone wrong, not the piece.
                                         eprintln!(
@@ -867,27 +958,51 @@ impl Meetings {
                                         engine.believe_empty_until = since_boot + BELIEVE_EMPTY_MS;
                                     }
                                 }
-                                NewTurn {
-                                    kind: Kind::Speech,
-                                    started_at: piece.start,
-                                    ended_at: piece.end,
-                                    voice,
-                                    text: shared.fillers.drop(&vocabulary.correct(&text)),
+                                let mut voice = voice;
+                                if piece.track == Track::Computer
+                                    && room
+                                    && computer.is_none()
+                                    && count_words(&heard.text) > 0
+                                {
+                                    computer = store.voice(id, teller.new_number()).ok();
+                                    voice = computer;
                                 }
+                                // The voices once the text is known: a piece with no word
+                                // costs them nothing.
+                                let rows = (piece.track == several && !heard.words.is_empty())
+                                    .then(|| teller.rows(&pcm, since_boot))
+                                    .flatten();
+                                let runs: Vec<_> = match rows {
+                                    Some(rows) => {
+                                        let mut slots = voices::slots(&heard.words, &rows);
+                                        voices::smooth(&heard.words, &mut slots);
+                                        voices::runs(&slots)
+                                            .into_iter()
+                                            .map(|(slot, words)| {
+                                                let number = teller.number(slot);
+                                                (store.voice(id, number).ok(), words)
+                                            })
+                                            .collect()
+                                    }
+                                    None => Vec::new(),
+                                };
+                                piece_turns(&piece, &heard, &runs, voice, clean)
                             }
                         }
                     }
                 },
             };
+            self.voices_off(id, teller.off(clock.since_boot()));
             if self.dead() {
                 return;
             }
             let added = match piece.what {
-                What::Hole => store.add_turn(id, &turn).map(drop),
-                _ => store.add_turns(id, piece.track.name(), &[turn]).map(drop),
+                What::Hole => store.add_turn(id, &turns[0]).map(drop),
+                _ => store.add_turns(id, piece.track.name(), &turns).map(drop),
             };
             if let Err(e) = added {
                 eprintln!("vocaline: a turn of meeting {id} could not be written: {e}");
+                ready = Some(turns);
                 thread::sleep(RETRY);
                 continue;
             }
@@ -896,6 +1011,10 @@ impl Meetings {
             {
                 eprintln!("vocaline: a piece of meeting {id} could not be erased: {e}");
             }
+            // What a crash left is not how fast the machine is.
+            if piece.closed.is_none() {
+                self.hold(id, clock.since_boot() - began);
+            }
             failed = 0;
             emptied = false;
             self.written(id);
@@ -903,6 +1022,7 @@ impl Meetings {
         if self.dead() {
             return;
         }
+        drop(teller);
         // Unloaded before the meeting is said to be over.
         drop(engine);
         let mut going = shared.going.lock().unwrap();
@@ -957,6 +1077,38 @@ impl Meetings {
                 return None;
             }
             going = self.shared.changed.wait(going).unwrap();
+        }
+    }
+
+    /// The decoding of meeting `id` was held back `ms` by what is not the machine's speed.
+    fn hold(&self, id: i64, ms: i64) {
+        if let Some(g) = self
+            .shared
+            .going
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|g| g.id == id)
+        {
+            g.held += ms.max(0);
+        }
+    }
+
+    fn held(&self, id: i64) -> i64 {
+        let going = self.shared.going.lock().unwrap();
+        going.as_ref().filter(|g| g.id == id).map_or(0, |g| g.held)
+    }
+
+    fn voices_off(&self, id: i64, why: Option<&str>) {
+        if let Some(g) = self
+            .shared
+            .going
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|g| g.id == id)
+        {
+            g.voices_off = why.map(String::from);
         }
     }
 
@@ -1027,10 +1179,51 @@ impl Loaded {
     }
 }
 
-/// The `id` of the voice of each track; none for the microphone of a room.
-fn voices(store: &mut Store, id: i64, room: bool) -> [Option<i64>; 2] {
-    [if room { None } else { Some(0) }, Some(1)]
-        .map(|number| number.and_then(|number| store.voice(id, number).ok()))
+/// The turns of a piece: one per voice in the order they spoke (`runs`, the words of each), or,
+/// when its voices are not told, one of `voice`. The first starts with the piece, each ends
+/// where the next begins; a turn left with no word once `clean` is not written.
+fn piece_turns(
+    piece: &Waiting,
+    heard: &Heard,
+    runs: &[(Option<i64>, std::ops::Range<usize>)],
+    voice: Option<i64>,
+    clean: impl Fn(&str) -> String,
+) -> Vec<NewTurn> {
+    let turn = |voice, started_at, text| NewTurn {
+        kind: Kind::Speech,
+        started_at,
+        ended_at: piece.end,
+        voice,
+        text,
+    };
+    if runs.is_empty() {
+        return vec![turn(voice, piece.start, clean(&heard.text))];
+    }
+    let mut turns: Vec<NewTurn> = Vec::new();
+    for (voice, words) in runs {
+        let said: Vec<&str> = heard.words[words.clone()]
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect();
+        let text = clean(&said.join(" "));
+        if count_words(&text) == 0 {
+            continue;
+        }
+        let start = (piece.start + heard.words[words.start].start).clamp(piece.start, piece.end);
+        match turns.last_mut() {
+            Some(last) if last.voice == *voice => {
+                last.text.push(' ');
+                last.text.push_str(&text);
+            }
+            Some(last) => {
+                let start = start.max(last.started_at);
+                last.ended_at = start;
+                turns.push(turn(*voice, start, text));
+            }
+            None => turns.push(turn(*voice, piece.start, text)),
+        }
+    }
+    turns
 }
 
 /// The pieces a daemon that died left on the disk and not written, in the order they began. The
@@ -1073,6 +1266,7 @@ fn left_on_disk(folder: &Path, store: &Store, id: i64) -> Vec<Waiting> {
                 start,
                 end: start + ms(samples as u64),
                 what: What::Piece { path, samples },
+                closed: None,
             });
         }
     }
@@ -1227,6 +1421,10 @@ struct Recorder {
     mirror: Option<(i64, File, usize)>,
     /// The file the whole sound of the track is kept in, when it is.
     kept: Option<File>,
+    /// The microphone's echo canceller, started with its first sound.
+    cancel: Option<Box<dyn Cancel>>,
+    /// When (`since_boot`) a canceller that failed is started again.
+    cancel_again: i64,
 }
 
 /// A stretch of a track heard with no hole in it: its samples are dated by their count from its
@@ -1346,8 +1544,15 @@ impl Recorder {
         } else {
             segment.least_late = segment.least_late.min(late);
         }
-        if self.track == Track::Mic && self.dictating() {
-            chunk.fill(0);
+        let at = self.segment.wall + ms(self.segment.heard);
+        match self.track {
+            Track::Mic if self.dictating() => chunk.fill(0),
+            Track::Mic => self.cancel_echo(chunk, at, since_boot),
+            Track::Computer => {
+                let shared = &self.meetings.shared;
+                shared.far.lock().unwrap().played(at, chunk);
+                shared.played.notify_all();
+            }
         }
         if let Some(kept) = &mut self.kept {
             let bytes: Vec<u8> = chunk.iter().map(|&s| mulaw(s)).collect();
@@ -1391,9 +1596,49 @@ impl Recorder {
                 start,
                 end,
                 what: What::Hole,
+                closed: None,
             });
         }
         shared.changed.notify_all();
+    }
+
+    /// Takes out of what the microphone heard at `at` the echo of what the computer played then.
+    fn cancel_echo(&mut self, chunk: &mut [i16], at: i64, since_boot: i64) {
+        let shared = &self.meetings.shared;
+        if self.cancel.is_none() {
+            if since_boot < self.cancel_again {
+                return;
+            }
+            match shared.ports.echo.start() {
+                Ok(cancel) => self.cancel = Some(cancel),
+                Err(e) => {
+                    eprintln!("vocaline: the echo canceller cannot start, tried again soon: {e}");
+                    self.cancel_again = since_boot + CANCEL_AGAIN_MS;
+                    return;
+                }
+            }
+        }
+        let far = {
+            let mut far = shared.far.lock().unwrap();
+            let deadline = Instant::now() + FAR_WAIT;
+            // Waited for only while the computer's track is just behind: one that stopped, or
+            // that is ahead, is not.
+            let until = at + ms(chunk.len() as u64);
+            while far.end().is_some_and(|end| end < until && end >= at - 500) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() || self.meetings.dead() {
+                    break;
+                }
+                far = shared.played.wait_timeout(far, left).unwrap().0;
+            }
+            far.from(at, chunk.len())
+        };
+        let cancel = self.cancel.as_mut().expect("started above");
+        if let Err(e) = cancel.cancel(chunk, &far) {
+            eprintln!("vocaline: the echo canceller failed, it is started again soon: {e}");
+            self.cancel = None;
+            self.cancel_again = since_boot + CANCEL_AGAIN_MS;
+        }
     }
 
     /// What a dictation hears is not the meeting's.
@@ -1436,6 +1681,7 @@ impl Recorder {
             self.drop_mirror();
         }
         let shared = &self.meetings.shared;
+        let since_boot = shared.ports.clock.since_boot();
         let mut going = shared.going.lock().unwrap();
         if let Some(g) = going.as_mut() {
             g.waiting.push_back(Waiting {
@@ -1443,6 +1689,7 @@ impl Recorder {
                 start,
                 end,
                 what,
+                closed: Some((since_boot, g.held)),
             });
         }
         shared.changed.notify_all();

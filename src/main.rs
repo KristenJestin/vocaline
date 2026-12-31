@@ -47,6 +47,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    // A helper of the daemon's meeting serves its pipes, and nothing else.
+    if let Cli::Helper(args) = &cli {
+        return meeting::run_helper(args);
+    }
     // The version needs no session: it answers outside one, in a build script or over ssh.
     if cli == Cli::Version {
         println!("{}", cli::VERSION);
@@ -55,7 +59,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let dirs = Dirs::from_env()?;
     match cli {
         Cli::Help => println!("{}", cli::USAGE),
-        Cli::Version => unreachable!("answered above"),
+        Cli::Version | Cli::Helper(_) => unreachable!("answered above"),
         Cli::Daemon {
             audio_file,
             computer_file,
@@ -89,7 +93,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut out = std::io::stdout().lock();
             let config = setup::configure(&dirs, &setup::NvidiaSmi, &mut out)?;
             setup::setup(
-                &setup::wanted(&config.engine),
+                &setup::wanted_all(&config.engine, &dirs),
                 setup::CATALOGUE,
                 &setup::Curl,
                 &mut out,
@@ -116,6 +120,10 @@ fn run_daemon(
     let transcriber = Arc::new(meeting::CrispServer::new(
         config.engine.clone(),
         config.meeting.backend,
+    ));
+    let voices = Arc::new(meeting::HelperVoices::new(
+        &config.engine.command,
+        dirs.voice_model(),
     ));
     let fillers = Fillers::new(&config.text.filler_words);
     let engine = Arc::new(CrispAsr::new(config.engine));
@@ -151,6 +159,8 @@ fn run_daemon(
             mic,
             computer,
             transcriber,
+            voices,
+            echo: Arc::new(meeting::HelperEcho),
             clock: Arc::new(meeting::SystemClock),
         },
         meeting::Places {
