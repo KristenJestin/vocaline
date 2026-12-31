@@ -151,7 +151,7 @@ impl Service for FakeService {
                 assert!(line.starts_with("meeting start "), "{line}");
                 (&stream)
                     .write_all(
-                        b"{\"meeting\":3,\"title\":null,\"status\":\"recording\",\"started_at\":\"2026-12-31T14:00:00+01:00\",\"ended_at\":null,\"last\":0,\"behind_s\":0,\"keeps_sound\":false}\n",
+                        b"{\"meeting\":3,\"title\":null,\"status\":\"recording\",\"started_at\":\"2026-12-31T14:00:00+01:00\",\"ended_at\":null,\"last\":0,\"behind_s\":0,\"keeps_sound\":false,\"voices_off\":null}\n",
                     )
                     .unwrap();
             }
@@ -218,6 +218,7 @@ fn report(title: Option<&str>, status: &str, behind_s: u64) -> Report {
         last: 44,
         behind_s,
         keeps_sound: false,
+        voices_off: None,
     }
 }
 
@@ -245,6 +246,14 @@ fn a_person_reads_the_meeting_as_the_issue_shows_it() {
         ..planning.clone()
     };
     assert!(human(&kept, Shown::Status, now).ends_with("\n  sound    kept"));
+    let slow = Report {
+        voices_off: Some("this machine is too slow".into()),
+        ..planning.clone()
+    };
+    assert!(
+        human(&slow, Shown::Status, now)
+            .ends_with("\n  voices   not told apart: this machine is too slow")
+    );
     assert_eq!(
         human(
             &report(Some("Planning"), "finishing", 9),
@@ -271,7 +280,7 @@ fn a_program_reads_one_object_and_an_error_is_one_sentence() {
     let line = serde_json::to_string(&report(Some("Planning"), "recording", 6)).unwrap();
     assert_eq!(
         line,
-        r#"{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false}"#
+        r#"{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"voices_off":null}"#
     );
     assert_eq!(
         read_answer(&line),
