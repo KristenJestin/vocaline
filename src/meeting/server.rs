@@ -234,9 +234,13 @@ struct Token {
 
 fn text_of(body: &[u8]) -> io::Result<Heard> {
     let answer: Answer = serde_json::from_slice(body).map_err(|e| {
+        // Never the answer itself, nor a value of it as serde quotes them: it holds what was
+        // said, and errors go to the log.
         io::Error::other(format!(
-            "the engine's answer is not understood ({e}): {}",
-            String::from_utf8_lossy(body)
+            "the engine's answer is not understood ({:?} error at column {} of {} bytes)",
+            e.classify(),
+            e.column(),
+            body.len()
         ))
     })?;
     let mut words: Vec<Word> = Vec::new();
@@ -513,6 +517,18 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         drop(held.join());
+    }
+
+    #[test]
+    fn an_answer_that_is_not_understood_is_an_error_without_what_was_said() {
+        for body in [
+            r#"{"text":"zebrafish"#,
+            r#"{"text":"ok","segments":"zebrafish"}"#,
+        ] {
+            let error = text_of(body.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains("not understood"), "{error}");
+            assert!(!error.contains("zebrafish"), "{error}");
+        }
     }
 
     #[test]
