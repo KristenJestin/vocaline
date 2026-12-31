@@ -103,6 +103,8 @@ pub enum Cli {
     Setup,
     Version,
     Help,
+    /// `meeting-helper …`: what a meeting runs apart from the daemon; never typed.
+    Helper(Vec<String>),
 }
 
 impl Cli {
@@ -126,6 +128,9 @@ impl Cli {
             ["stats"] => Ok(Cli::Stats { json: false }),
             ["stats", "--json"] => Ok(Cli::Stats { json: true }),
             ["setup"] => Ok(Cli::Setup),
+            ["meeting-helper", rest @ ..] => Ok(Cli::Helper(
+                rest.iter().map(|word| word.to_string()).collect(),
+            )),
             ["help" | "--help" | "-h"] => Ok(Cli::Help),
             ["--version" | "-V"] => Ok(Cli::Version),
             [word] => Command::parse(word)

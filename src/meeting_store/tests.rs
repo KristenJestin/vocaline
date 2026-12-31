@@ -719,7 +719,15 @@ fn the_meetings_are_listed_most_recent_first_and_the_latest_is_found() {
 fn old_schema(path: &Path) {
     let mut store = Store::open_with(path, &MIGRATIONS[..1]).unwrap();
     let meeting = store.start_meeting("old", T0).unwrap();
-    store.add_turn(meeting, &say(T0, "kept")).unwrap();
+    // As that release wrote a turn: it had no track.
+    store
+        .connection
+        .execute(
+            "INSERT INTO turn (meeting_id, n, kind, started_at, ended_at, text)
+             VALUES (?1, 1, 'speech', ?2, ?2, 'kept')",
+            params![meeting, T0],
+        )
+        .unwrap();
 }
 
 #[test]
@@ -788,23 +796,76 @@ fn an_error_of_the_store_reads_as_a_sentence() {
 }
 
 #[test]
-fn a_piece_is_written_when_its_meeting_has_a_turn_of_its_voice_that_starts_with_it() {
+fn a_piece_is_written_when_its_meeting_has_a_turn_of_its_track_that_starts_with_it() {
     let (mut store, _) = store("written");
     let id = store.start_meeting("", 0).unwrap();
-    let me = store.voice(id, 0).unwrap();
+    let two = store.voice(id, 2).unwrap();
     store
-        .add_turn(
+        .add_turns(
             id,
-            &NewTurn {
-                voice: Some(me),
-                ..say(1_000, "Bonjour.")
-            },
+            "computer",
+            &[
+                NewTurn {
+                    voice: Some(two),
+                    ..say(1_000, "Bonjour.")
+                },
+                say(1_500, "Sans voix."),
+            ],
         )
         .unwrap();
-    store.add_turn(id, &say(2_000, "Sans voix.")).unwrap();
-    assert!(store.has_turn(id, Some(me), 1_000).unwrap());
-    assert!(!store.has_turn(id, None, 1_000).unwrap());
-    assert!(!store.has_turn(id, Some(me), 1_001).unwrap());
-    assert!(store.has_turn(id, None, 2_000).unwrap());
-    assert!(!store.has_turn(id + 1, None, 2_000).unwrap());
+    assert!(store.has_turn(id, "computer", 1_000).unwrap());
+    assert!(!store.has_turn(id, "mic", 1_000).unwrap());
+    assert!(!store.has_turn(id, "computer", 1_001).unwrap());
+    assert!(!store.has_turn(id + 1, "computer", 1_000).unwrap());
+}
+
+#[test]
+fn the_turns_of_one_piece_are_written_all_together_or_not_at_all() {
+    let (mut store, _) = store("together");
+    let id = store.start_meeting("", 0).unwrap();
+    let one = store.voice(id, 1).unwrap();
+    let written = store
+        .add_turns(
+            id,
+            "computer",
+            &[
+                NewTurn {
+                    voice: Some(one),
+                    ..say(1_000, "Bonjour.")
+                },
+                say(1_500, ""),
+                say(2_000, "Au revoir."),
+            ],
+        )
+        .unwrap();
+    assert_eq!(written, [1, 2]);
+    // A voice that is not of the meeting fails the second turn: the first is not kept either.
+    let failed = store.add_turns(
+        id,
+        "computer",
+        &[
+            say(3_000, "Encore."),
+            NewTurn {
+                voice: Some(999),
+                ..say(3_500, "Personne.")
+            },
+        ],
+    );
+    assert!(failed.is_err());
+    assert_eq!(numbers(&all(&store, id)), [1, 2]);
+    assert!(!store.has_turn(id, "computer", 3_000).unwrap());
+}
+
+#[test]
+fn a_store_of_the_first_schema_tells_the_track_of_the_turns_written_after() {
+    let path = file("first-schema");
+    old_schema(&path);
+    let mut store = Store::open(&path).unwrap();
+    let id = store.latest().unwrap().unwrap().id;
+    assert!(!store.has_turn(id, "mic", T0).unwrap());
+    store
+        .add_turns(id, "mic", &[say(T0 + 5_000, "Nouveau.")])
+        .unwrap();
+    assert!(store.has_turn(id, "mic", T0 + 5_000).unwrap());
+    assert_eq!(all(&store, id).turns.len(), 2);
 }

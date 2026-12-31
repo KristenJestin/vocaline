@@ -43,7 +43,9 @@ systemctl --user enable --now vocaline.service   # the daemon, with the graphica
 
 `vocaline setup` downloads the model and the VAD model the configuration names into
 `~/.local/share/vocaline/models`, checks their sha256, and leaves alone a file already there:
-Parakeet TDT 0.6B v3 q8_0 (674 MB) and Silero VAD v6.2.0 (0.9 MB) by default. It knows
+Parakeet TDT 0.6B v3 q8_0 (674 MB) and Silero VAD v6.2.0 (0.9 MB) by default, and the model that
+tells the voices of a meeting apart, NVIDIA's Nemotron-3-Diarization q8_0 (107 MB, under the
+[OpenMDW 1.1](https://openmdw.ai/license/1-1/) licence, which lets anyone download and use it). It knows
 `parakeet-tdt-0.6b-v3-q8_0.gguf`, `-q5_0`, `-q4_k` (for a smaller machine) and
 `canary-1b-v2-q8_0.gguf`; another file, put it in the models folder yourself.
 
@@ -338,7 +340,7 @@ Vocaline et tout.` No model is involved and it costs nothing.
 
 `vocaline meeting` listens for an hour instead of a phrase, and writes down what is said as it
 goes. Two tracks are recorded: the microphone (`Me`) and the sound of the computer (the other side
-of a call, one voice for now).
+of a call), whose people are told apart: `Voice 1`, `Voice 2`… in the order they first speak.
 
 ```sh
 vocaline meeting start --title "Planning"   # gives its number and ends at once; --every 5m: how often it announces its progress
@@ -360,6 +362,7 @@ $ vocaline meeting status
 recording 12 "Planning" for 42 min, since 14:00
   text     6 s behind
   sound    erased once written
+  voices   not told apart: this machine is too slow     # only when they are not
   announce every 10 min
 
 $ vocaline meeting stop
@@ -374,11 +377,13 @@ its input. With `--room`, several people are around the microphone: none of them
 `start`, `stop` and `status` take `--json`, and then print one object, times in
 ISO 8601 with their offset; `last` is the number of the last turn written, `behind_s` the seconds
 of sound heard and not yet written, `keeps_sound` whether the sound stays (see `keep_audio` below),
-`problems` what goes wrong right now (empty when nothing does, see below), `every` the pace at which
-its progress is announced (see below; null once it is over); with no meeting going on, `status` prints `{"meeting":null}`:
+`voices_off` why the voices are not told apart now (`null` while they are), `problems` what goes
+wrong right now (empty when nothing does, see below), `every` the pace at which its progress is
+announced (see below; null once it is over); with no meeting going on, `status` prints
+`{"meeting":null}`:
 
 ```json
-{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"problems":[],"every":"10m"}
+{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"voices_off":null,"problems":[],"every":"10m"}
 ```
 
 An error is one sentence on the error output and an exit code that is not 0. Only one meeting
@@ -429,7 +434,8 @@ system runs (`vocaline.service`); if it does not run, `start` asks the system to
 
 - The text: in `$XDG_DATA_HOME/vocaline/meetings.db` (usually
   `~/.local/share/vocaline/meetings.db`), a SQLite file readable by you only, one turn per piece
-  of speech, each with the time it was said. The vocabulary and the filler words apply as in a
+  of speech and per person in it, each with the time it was said and the number of its voice
+  (nothing else of a voice is kept). The vocabulary and the filler words apply as in a
   dictation.
 - The sound: on the disk first, in `$XDG_DATA_HOME/vocaline/meetings/<number>/`, private to you,
   in pieces of at most 11 s closed at a pause; each piece is erased as soon as its text is
@@ -448,6 +454,38 @@ with no grey text. A busy machine falls behind and catches up; `status` says by 
 dictation during a meeting goes first: what you dictate is pasted and is not in the meeting, and
 nothing of the meeting is decoded until the dictation is over. A meeting does not pause the
 media players.
+
+**The voices.** The sound of the computer is given, piece by piece, to Nemotron-3-Diarization,
+which says every 10 ms who of its voices speaks; each word goes to the voice that speaks
+in its middle, and a piece where several people speak is written as one turn per person, in
+the order they spoke. A word or two given to someone else in the middle of a sentence stays with
+the sentence; a short answer said on its own (`oui`, `d'accord`) keeps its own voice. When two
+speak at once, each word is written once, with the louder.
+
+- **Told apart, not recognised.** What the model needs to compare voices stays in its memory,
+  for the meeting; nothing of a voice is written to the disk but its number, so nobody is
+  recognised from one meeting to the next. A name is given by hand (`meeting name`, below).
+- **At most eight people** are told apart in a meeting: the model has eight voices. A ninth
+  person is given the number of the voice the model finds closest.
+- **After a crash** (of the daemon, or of the process that runs the model), nothing of the voices
+  is left: the people heard after it get new numbers, never one somebody else had.
+- **With `--room`**, the voices are told apart on the microphone instead, yours among them, and
+  the sound of the computer is one voice more.
+- **On loudspeakers** the others come back in through the microphone: PipeWire's echo canceller
+  (WebRTC, the one of its `echo-cancel` module) takes them out of it, with what the computer
+  played as its reference, so a sentence is not written twice. With a headset there is nothing
+  to take out. Its settings are not yours to choose.
+- **A machine that cannot keep up** writes the text without the voices rather than falling
+  behind: once a piece is written a minute after it was heard (a dictation and a failing engine
+  not counted), the voices are not told apart for the rest of the meeting, the model is
+  unloaded, and `status` says so. Without the model (`vocaline setup` fetches it), a meeting is
+  written with no voices and `status` says why.
+- The model and the echo canceller each run in a process of their own (`vocaline
+  meeting-helper`, started and killed by the daemon, at the lowest priority, the GPU left
+  alone): one that crashes or hangs costs the voices, or the echo, of a moment, never the
+  meeting nor a dictation; it is started again.
+
+These were measured on synthetic voices only: the easy case.
 
 **A meeting is not lost.** Every piece of sound is on the disk before it is decoded, so:
 
@@ -546,8 +584,9 @@ number that was given and the exit code is 0. `more` says that the answer was cu
 long (200 turns): ask again at once with `--after <last>`. `status` says whether the meeting goes
 on (`recording`, `paused`, `finishing`) or is over (`done`, `cut`): when it is over and `turns`
 is empty, there is nothing more to wait for. A turn's `kind` is `speech`, `pause` or `missed`
-(a gap: nothing was heard); `voice` is 0 for you, `name` is the name given to the voice as it is
-now, and a pause or a gap has neither (its length is `end` minus `start`). `--follow` is for a
+(a gap: nothing was heard); `voice` is 0 for you, `null` when the voices were not told apart,
+`name` is the name given to the voice as it is now, and a pause or a gap has neither (its length
+is `end` minus `start`). `--follow` is for a
 person and does not go with `--json`.
 
 ## Statistics

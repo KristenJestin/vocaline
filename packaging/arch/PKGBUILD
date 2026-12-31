@@ -14,7 +14,7 @@ depends=(
   libgomp   # CrispASR's threads
   openblas  # CrispASR's mel filterbank
   curl      # vocaline setup
-  pipewire  # pw-record
+  pipewire-audio  # pw-record, and the echo canceller of a meeting on loudspeakers
   wtype     # the paste shortcut
 )
 optdepends=(

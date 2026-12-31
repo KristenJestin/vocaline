@@ -296,7 +296,7 @@ pub fn wait_written(store: &Path, meeting: i64, step: Duration) -> Result<Report
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("there is no meeting {meeting}"))?;
         if !found.status.is_going() {
-            return Ok(Report::of(&found, 0));
+            return Ok(Report::of(&found, 0, None));
         }
         thread::sleep(step);
     }
@@ -351,6 +351,9 @@ fn human(report: &Report, shown: Shown, now: jiff::Timestamp) -> String {
             } else {
                 "erased once written"
             };
+            let voices = report.voices_off.as_ref().map_or(String::new(), |why| {
+                format!("\n  voices   not told apart: {why}")
+            });
             let announced = match report.every {
                 Some(Every::Minutes(minutes)) => format!("\n  announce every {minutes} min"),
                 Some(Every::Never) => "\n  announce never".to_string(),
@@ -362,7 +365,7 @@ fn human(report: &Report, shown: Shown, now: jiff::Timestamp) -> String {
                 .map(|problem| format!("\n  problem  {problem}"))
                 .collect();
             format!(
-                "{name}{since}\n  text     {} s behind\n  sound    {sound}{announced}{problems}",
+                "{name}{since}\n  text     {} s behind\n  sound    {sound}{voices}{announced}{problems}",
                 report.behind_s
             )
         }

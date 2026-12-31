@@ -37,8 +37,24 @@ pub trait Transcriber: Send + Sync {
 }
 
 pub trait Server: Send {
-    /// The text of a piece of 16 kHz mono sound.
-    fn transcribe(&mut self, pcm: &[i16]) -> io::Result<String>;
+    /// The text of a piece of 16 kHz mono sound, with the time of each word.
+    fn transcribe(&mut self, pcm: &[i16]) -> io::Result<Heard>;
+}
+
+/// What the engine heard in a piece.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Heard {
+    pub text: String,
+    /// Its words in order, as the engine wrote them; joined by a space they give `text`.
+    pub words: Vec<Word>,
+}
+
+/// A word, and when it was said: milliseconds from the start of its piece.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub start: i64,
+    pub end: i64,
 }
 
 /// The engine of the configuration, on the backend the meeting is given.
@@ -168,7 +184,7 @@ impl Running {
 }
 
 impl Server for Running {
-    fn transcribe(&mut self, pcm: &[i16]) -> io::Result<String> {
+    fn transcribe(&mut self, pcm: &[i16]) -> io::Result<Heard> {
         let (content_type, body) = form(pcm);
         match request(
             self.port,
@@ -197,27 +213,67 @@ impl Drop for Running {
 #[derive(Deserialize)]
 struct Answer {
     text: String,
+    #[serde(default)]
+    segments: Vec<Segment>,
 }
 
-fn text_of(body: &[u8]) -> io::Result<String> {
+#[derive(Deserialize)]
+struct Segment {
+    #[serde(default)]
+    tokens: Vec<Token>,
+}
+
+/// A piece of a word, times in milliseconds from the start of the piece; one that begins with
+/// a space begins a word.
+#[derive(Deserialize)]
+struct Token {
+    text: String,
+    t0: i64,
+    t1: i64,
+}
+
+fn text_of(body: &[u8]) -> io::Result<Heard> {
     let answer: Answer = serde_json::from_slice(body).map_err(|e| {
+        // Never the answer itself, nor a value of it as serde quotes them: it holds what was
+        // said, and errors go to the log.
         io::Error::other(format!(
-            "the engine's answer is not understood ({e}): {}",
-            String::from_utf8_lossy(body)
+            "the engine's answer is not understood ({:?} error at column {} of {} bytes)",
+            e.classify(),
+            e.column(),
+            body.len()
         ))
     })?;
-    Ok(answer.text.trim().to_string())
+    let mut words: Vec<Word> = Vec::new();
+    for token in answer.segments.iter().flat_map(|s| &s.tokens) {
+        match words.last_mut() {
+            Some(word) if !token.text.starts_with(' ') => {
+                word.text.push_str(&token.text);
+                word.end = token.t1;
+            }
+            _ => words.push(Word {
+                text: token.text.trim().to_string(),
+                start: token.t0,
+                end: token.t1,
+            }),
+        }
+    }
+    words.retain(|word| !word.text.is_empty());
+    Ok(Heard {
+        text: answer.text.trim().to_string(),
+        words,
+    })
 }
 
 const BOUNDARY: &str = "vocaline-piece-boundary";
 
-/// The form of a request to `/inference`: the piece as a WAV file, its text asked as JSON.
+/// The form of a request to `/inference`: the piece as a WAV file, its text and the time of its
+/// words asked as JSON.
 fn form(pcm: &[i16]) -> (String, Vec<u8>) {
     let mut body = Vec::new();
     body.extend(
         format!(
             "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\n\
-             json\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+             verbose_json\r\n--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
              filename=\"piece.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
         )
         .as_bytes(),
@@ -416,11 +472,11 @@ mod tests {
         let (status, answer) =
             request(port, "POST", "/inference", &content_type, &body, ANSWER).unwrap();
         assert_eq!(status, 200);
-        assert_eq!(text_of(&answer).unwrap(), "Bonjour à tous.");
+        assert_eq!(text_of(&answer).unwrap().text, "Bonjour à tous.");
         let asked = String::from_utf8_lossy(&asked.join().unwrap()).into_owned();
         assert!(asked.starts_with("POST /inference HTTP/1.1\r\n"), "{asked}");
         assert!(
-            asked.contains("name=\"response_format\"\r\n\r\njson"),
+            asked.contains("name=\"response_format\"\r\n\r\nverbose_json"),
             "{asked}"
         );
         assert!(asked.contains("RIFF"), "{asked}");
@@ -432,7 +488,7 @@ mod tests {
             parse_answer(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"te\r\n8\r\nxt\":\"a\"}\r\n0\r\n\r\n")
                 .unwrap();
         assert_eq!(status, 200);
-        assert_eq!(text_of(&body).unwrap(), "a");
+        assert_eq!(text_of(&body).unwrap().text, "a");
     }
 
     #[test]
@@ -461,6 +517,45 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         drop(held.join());
+    }
+
+    #[test]
+    fn an_answer_that_is_not_understood_is_an_error_without_what_was_said() {
+        for body in [
+            r#"{"text":"zebrafish"#,
+            r#"{"text":"ok","segments":"zebrafish"}"#,
+        ] {
+            let error = text_of(body.as_bytes()).unwrap_err().to_string();
+            assert!(error.contains("not understood"), "{error}");
+            assert!(!error.contains("zebrafish"), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_engine_gives_the_time_of_each_word() {
+        // As crispasr 0.8.61 answers `verbose_json`: words in pieces, a space begins a word.
+        let body = r#"{"backend":"parakeet","duration":2,"text":"relancé lundi, mais","segments":[
+            {"t0":160,"t1":1400,"text":"relancé lundi, mais","tokens":[
+                {"text":" rel","t0":160,"t1":320},{"text":"an","t0":320,"t1":400},
+                {"text":"cé","t0":400,"t1":560},{"text":" l","t0":640,"t1":800},
+                {"text":"undi","t0":800,"t1":1120},{"text":",","t0":1120,"t1":1200},
+                {"text":" mais","t0":1200,"t1":1360}]}]}"#
+            .as_bytes();
+        let heard = text_of(body).unwrap();
+        assert_eq!(heard.text, "relancé lundi, mais");
+        let words: Vec<(&str, i64, i64)> = heard
+            .words
+            .iter()
+            .map(|w| (w.text.as_str(), w.start, w.end))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                ("relancé", 160, 560),
+                ("lundi,", 640, 1200),
+                ("mais", 1200, 1360)
+            ]
+        );
     }
 
     #[test]

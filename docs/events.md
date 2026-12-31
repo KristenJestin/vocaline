@@ -57,7 +57,7 @@ The answer to the `meeting` commands is one line too, the meeting as `vocaline m
 prints it, or an error:
 
 ```json
-{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"problems":[]}
+{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"voices_off":null,"problems":[],"every":"10m"}
 {"meeting":null}
 {"error":"meeting 12 is going on"}
 ```
@@ -69,7 +69,8 @@ start` answers `{"error":"meeting 12 is finishing: a new one can start once what
 written"}`. `title` is null when none was
 given; `last` is the number of the last turn written (0 before the first); `behind_s` the seconds
 of sound heard and not yet written; `keeps_sound` whether the whole sound stays on the disk once
-the text is written; `problems` what goes wrong at this moment, one sentence each (the engine
+the text is written; `voices_off` why the voices are not told apart now (`"this machine is too
+slow"`, a missing model, a failure), null while they are; `problems` what goes wrong at this moment, one sentence each (the engine
 does not start or fails piece after piece, a track is lost), empty when nothing does. `meeting
 start` asks nobody whether the people recorded were told: the command line does, before it
 sends it. What changes in a meeting is told in the event stream too (see "The meeting in the

@@ -30,7 +30,8 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The schema, one entry per version: the version of a file is how many were run on it
 /// (`user_version`). A change to the schema is a new entry at the end, never an edit.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE meeting (
         -- AUTOINCREMENT: a number is never given again, even after a deletion.
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -67,7 +68,13 @@ const MIGRATIONS: &[&str] = &["
         text       TEXT    NOT NULL,
         PRIMARY KEY (meeting_id, n)
     ) WITHOUT ROWID;
-"];
+",
+    "
+    -- The track a piece of speech was heard on (`mic`, `computer`): one piece may now be
+    -- written as several turns of several voices. None for a pause or a gap.
+    ALTER TABLE turn ADD COLUMN track TEXT;
+",
+];
 
 /// What is wrong, in a sentence that is good to show as it is.
 #[derive(Debug)]
@@ -454,13 +461,40 @@ impl Store {
     /// Writes a turn, which gets its number now: the one after the last of its meeting. Gives
     /// that number, or none when a `Speech` has no word, which is not written.
     pub fn add_turn(&mut self, meeting: i64, turn: &NewTurn) -> Result<Option<i64>, Error> {
-        if turn.kind == Kind::Speech && count_words(&turn.text) == 0 {
-            return Ok(None);
+        Ok(self
+            .write_turns(meeting, None, std::slice::from_ref(turn))?
+            .first()
+            .copied())
+    }
+
+    /// Writes the turns of one piece heard on `track`, in one transaction: all of them, in
+    /// order, or none. Gives their numbers; a `Speech` with no word is not written.
+    pub fn add_turns(
+        &mut self,
+        meeting: i64,
+        track: &str,
+        turns: &[NewTurn],
+    ) -> Result<Vec<i64>, Error> {
+        self.write_turns(meeting, Some(track), turns)
+    }
+
+    fn write_turns(
+        &mut self,
+        meeting: i64,
+        track: Option<&str>,
+        turns: &[NewTurn],
+    ) -> Result<Vec<i64>, Error> {
+        let turns: Vec<&NewTurn> = turns
+            .iter()
+            .filter(|turn| turn.kind != Kind::Speech || count_words(&turn.text) > 0)
+            .collect();
+        if turns.is_empty() {
+            return Ok(Vec::new());
         }
-        // The number is read and used in one transaction that holds the write lock, so two
+        // The numbers are read and used in one transaction that holds the write lock, so two
         // turns never get the same one, and a turn is visible only with all those before it.
         let tx = self.write()?;
-        let n: i64 = tx.query_row(
+        let first: i64 = tx.query_row(
             "SELECT COALESCE(MAX(n), 0) + 1 FROM turn WHERE meeting_id = ?1",
             [meeting],
             |row| row.get(0),
@@ -468,35 +502,36 @@ impl Store {
         if !exists(&tx, meeting)? {
             return Err(Error::NoMeeting(meeting));
         }
-        tx.execute(
-            "INSERT INTO turn (meeting_id, n, kind, started_at, ended_at, voice_id, text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                meeting,
-                n,
-                turn.kind.as_str(),
-                turn.started_at,
-                turn.ended_at,
-                turn.voice,
-                turn.text
-            ],
-        )?;
+        let mut written = Vec::with_capacity(turns.len());
+        for (n, turn) in (first..).zip(turns) {
+            tx.execute(
+                "INSERT INTO turn (meeting_id, n, kind, started_at, ended_at, voice_id, text, track)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    meeting,
+                    n,
+                    turn.kind.as_str(),
+                    turn.started_at,
+                    turn.ended_at,
+                    turn.voice,
+                    turn.text,
+                    track
+                ],
+            )?;
+            written.push(n);
+        }
         tx.commit()?;
-        Ok(Some(n))
+        Ok(written)
     }
 
-    /// Whether the meeting has a turn of this voice (none: no voice) that starts at `started_at`:
-    /// how a daemon started again tells a piece written from one that is not.
-    pub fn has_turn(
-        &self,
-        meeting: i64,
-        voice: Option<i64>,
-        started_at: i64,
-    ) -> Result<bool, Error> {
+    /// Whether the meeting has a turn heard on `track` that starts at `started_at`: how a daemon
+    /// started again tells a piece written from one that is not (the first turn of a piece
+    /// starts with it).
+    pub fn has_turn(&self, meeting: i64, track: &str, started_at: i64) -> Result<bool, Error> {
         Ok(self.connection.query_row(
             "SELECT EXISTS (SELECT 1 FROM turn
-             WHERE meeting_id = ?1 AND voice_id IS ?2 AND started_at = ?3)",
-            params![meeting, voice, started_at],
+             WHERE meeting_id = ?1 AND track = ?2 AND started_at = ?3)",
+            params![meeting, track, started_at],
             |row| row.get(0),
         )?)
     }

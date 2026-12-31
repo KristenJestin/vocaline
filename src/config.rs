@@ -14,6 +14,9 @@ pub const DEFAULT_ENGINE: &str = match option_env!("VOCALINE_ENGINE") {
     None => "crispasr",
 };
 
+/// The model that tells the voices of a meeting apart (#65).
+pub const VOICE_MODEL: &str = "Nemotron-3-Diarization.q8_0.gguf";
+
 /// The folders Vocaline uses, from the XDG variables.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dirs {
@@ -57,6 +60,11 @@ impl Dirs {
     /// What the daemon keeps of each dictation: counts and durations, never text.
     pub fn stats_file(&self) -> PathBuf {
         self.data.join("stats.jsonl")
+    }
+
+    /// The model that tells the voices of a meeting apart, fetched by `vocaline setup`.
+    pub fn voice_model(&self) -> PathBuf {
+        self.data.join("models").join(VOICE_MODEL)
     }
 
     /// The meetings: one SQLite file, readable by its owner only.
