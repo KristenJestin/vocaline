@@ -786,3 +786,25 @@ fn an_error_of_the_store_reads_as_a_sentence() {
         );
     }
 }
+
+#[test]
+fn a_piece_is_written_when_its_meeting_has_a_turn_of_its_voice_that_starts_with_it() {
+    let (mut store, _) = store("written");
+    let id = store.start_meeting("", 0).unwrap();
+    let me = store.voice(id, 0).unwrap();
+    store
+        .add_turn(
+            id,
+            &NewTurn {
+                voice: Some(me),
+                ..say(1_000, "Bonjour.")
+            },
+        )
+        .unwrap();
+    store.add_turn(id, &say(2_000, "Sans voix.")).unwrap();
+    assert!(store.has_turn(id, Some(me), 1_000).unwrap());
+    assert!(!store.has_turn(id, None, 1_000).unwrap());
+    assert!(!store.has_turn(id, Some(me), 1_001).unwrap());
+    assert!(store.has_turn(id, None, 2_000).unwrap());
+    assert!(!store.has_turn(id + 1, None, 2_000).unwrap());
+}

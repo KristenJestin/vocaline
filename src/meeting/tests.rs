@@ -44,6 +44,10 @@ fn sentence(words: &str) -> Vec<i16> {
 #[derive(Default)]
 struct Source {
     fail: bool,
+    /// The device is not there: it does not open.
+    gone: AtomicBool,
+    /// Nothing is heard but what is said: no silence between.
+    held: Arc<AtomicBool>,
     feed: Mutex<Option<mpsc::Sender<Vec<i16>>>>,
     opened: AtomicUsize,
     open_now: Arc<AtomicUsize>,
@@ -54,6 +58,7 @@ struct Source {
 
 struct SourceCapture {
     feed: mpsc::Receiver<Vec<i16>>,
+    held: Arc<AtomicBool>,
     open_now: Arc<AtomicUsize>,
     processed: Arc<AtomicUsize>,
     /// The last read gave a chunk pushed by the test.
@@ -62,7 +67,7 @@ struct SourceCapture {
 
 impl Microphone for Source {
     fn open(&self) -> io::Result<Box<dyn Capture>> {
-        if self.fail {
+        if self.fail || self.gone.load(Ordering::SeqCst) {
             return Err(io::Error::other("no such device"));
         }
         let (send, feed) = mpsc::channel();
@@ -71,6 +76,7 @@ impl Microphone for Source {
         self.open_now.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(SourceCapture {
             feed,
+            held: Arc::clone(&self.held),
             open_now: Arc::clone(&self.open_now),
             processed: Arc::clone(&self.processed),
             gave: false,
@@ -79,6 +85,11 @@ impl Microphone for Source {
 }
 
 impl Source {
+    /// The device goes, or is replaced: the capture open now ends.
+    fn unplug(&self) {
+        self.feed.lock().unwrap().take();
+    }
+
     /// Says `samples` into the capture open now, and waits until the meeting has dealt with
     /// them.
     fn say(&self, samples: &[i16]) {
@@ -107,17 +118,22 @@ impl Capture for SourceCapture {
         if std::mem::take(&mut self.gave) {
             self.processed.fetch_add(1, Ordering::SeqCst);
         }
-        match self.feed.recv_timeout(Duration::from_millis(10)) {
-            Ok(chunk) => {
-                buf[..chunk.len()].copy_from_slice(&chunk);
-                self.gave = true;
-                Ok(chunk.len())
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                buf.fill(0);
-                Ok(buf.len())
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Ok(0),
+        loop {
+            return match self.feed.recv_timeout(Duration::from_millis(10)) {
+                Ok(chunk) => {
+                    buf[..chunk.len()].copy_from_slice(&chunk);
+                    self.gave = true;
+                    Ok(chunk.len())
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) if self.held.load(Ordering::SeqCst) => {
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    buf.fill(0);
+                    Ok(buf.len())
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => Ok(0),
+            };
         }
     }
 }
@@ -161,6 +177,12 @@ impl Gate {
 struct FakeEngine {
     missing: bool,
     gate: Option<Arc<Gate>>,
+    /// Never answers: every piece times out.
+    hang: bool,
+    /// Dies on every piece that holds this word.
+    dies_on: Option<&'static str>,
+    /// A server answers nothing once it has answered this many pieces.
+    tired_after: Option<usize>,
     started: AtomicUsize,
     loaded: Arc<AtomicUsize>,
     /// The pieces it was given, by length.
@@ -169,6 +191,10 @@ struct FakeEngine {
 
 struct FakeServer {
     gate: Option<Arc<Gate>>,
+    hang: bool,
+    dies_on: Option<&'static str>,
+    tired_after: Option<usize>,
+    answered: usize,
     loaded: Arc<AtomicUsize>,
     pieces: Arc<Mutex<Vec<usize>>>,
 }
@@ -186,6 +212,10 @@ impl Transcriber for FakeEngine {
         self.loaded.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeServer {
             gate: self.gate.clone(),
+            hang: self.hang,
+            dies_on: self.dies_on,
+            tired_after: self.tired_after,
+            answered: 0,
             loaded: Arc::clone(&self.loaded),
             pieces: Arc::clone(&self.pieces),
         }))
@@ -198,23 +228,70 @@ impl Server for FakeServer {
             gate.pass();
         }
         self.pieces.lock().unwrap().push(pcm.len());
-        let mut words = Vec::new();
-        let mut last = 0;
-        for frame in pcm.chunks(S / 100) {
-            let loudest = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-            let k = ((loudest + 500) / 1000) as usize;
-            if k != 0 && k != last {
-                words.push(WORDS[k]);
-            }
-            last = k;
+        if self.hang {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer"));
         }
-        Ok(words.join(" "))
+        let text = hear(pcm);
+        if self.dies_on.is_some_and(|word| text.contains(word)) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionReset, "died"));
+        }
+        self.answered += 1;
+        if self.tired_after.is_some_and(|n| self.answered > n) {
+            return Ok(String::new());
+        }
+        Ok(text)
     }
+}
+
+/// The words of `word` in a sound, one per run of the same loudness.
+fn hear(pcm: &[i16]) -> String {
+    let mut words = Vec::new();
+    let mut last = 0;
+    for frame in pcm.chunks(S / 100) {
+        let loudest = frame.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        let k = ((loudest + 500) / 1000) as usize;
+        if k != 0 && k != last {
+            words.push(WORDS[k]);
+        }
+        last = k;
+    }
+    words.join(" ")
 }
 
 impl Drop for FakeServer {
     fn drop(&mut self) {
         self.loaded.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The clocks of a test: they move only when the test moves them.
+struct FakeClock {
+    wall: AtomicI64,
+    since_boot: AtomicI64,
+    boot: Mutex<String>,
+}
+
+impl Default for FakeClock {
+    fn default() -> FakeClock {
+        FakeClock {
+            wall: AtomicI64::new(T0),
+            since_boot: AtomicI64::new(3_600_000),
+            boot: Mutex::new("first boot".into()),
+        }
+    }
+}
+
+impl Clock for FakeClock {
+    fn now(&self) -> i64 {
+        self.wall.load(Ordering::SeqCst)
+    }
+
+    fn since_boot(&self) -> i64 {
+        self.since_boot.load(Ordering::SeqCst)
+    }
+
+    fn boot(&self) -> String {
+        self.boot.lock().unwrap().clone()
     }
 }
 
@@ -239,7 +316,7 @@ struct Desk {
     mic: Arc<Source>,
     computer: Arc<Source>,
     engine: Arc<FakeEngine>,
-    clock: Arc<AtomicI64>,
+    clock: Arc<FakeClock>,
     places: PathBuf,
 }
 
@@ -254,6 +331,22 @@ fn desk(name: &str, mic: Source, computer: Source, engine: FakeEngine) -> Desk {
     )
 }
 
+/// A desk that keeps the whole sound of its meetings.
+fn desk_keeping(name: &str) -> Desk {
+    let places = folder(name);
+    std::fs::create_dir_all(&places).unwrap();
+    std::fs::write(places.join("vocabulary.txt"), "").unwrap();
+    desk_in(
+        places,
+        Arc::new(FakeClock::default()),
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+        Arc::new(Mutex::new(State::Idle)),
+        true,
+    )
+}
+
 fn desk_with(
     name: &str,
     mic: Source,
@@ -265,20 +358,39 @@ fn desk_with(
     let places = folder(name);
     std::fs::create_dir_all(&places).unwrap();
     std::fs::write(places.join("vocabulary.txt"), vocabulary).unwrap();
+    desk_in(
+        places,
+        Arc::new(FakeClock::default()),
+        mic,
+        computer,
+        engine,
+        dictation,
+        false,
+    )
+}
+
+fn desk_in(
+    places: PathBuf,
+    clock: Arc<FakeClock>,
+    mic: Source,
+    computer: Source,
+    engine: FakeEngine,
+    dictation: Arc<Mutex<State>>,
+    keep_audio: bool,
+) -> Desk {
     let (mic, computer, engine) = (Arc::new(mic), Arc::new(computer), Arc::new(engine));
-    let clock = Arc::new(AtomicI64::new(T0));
-    let now = Arc::clone(&clock);
     let meetings = Meetings::new(
         Ports {
             mic: mic.clone(),
             computer: computer.clone(),
             transcriber: engine.clone(),
-            clock: Arc::new(move || now.load(Ordering::SeqCst)),
+            clock: clock.clone(),
         },
         Places {
             store: places.join("meetings.db"),
             sound: places.join("meetings"),
             vocabulary: places.join("vocabulary.txt"),
+            kept_audio: keep_audio.then(|| places.join("meeting-audio")),
         },
         Fillers::new(&["euh".to_string()]),
         dictation,
@@ -294,6 +406,32 @@ fn desk_with(
 }
 
 impl Desk {
+    /// The daemon is killed: nothing more is heard, decoded, written or erased.
+    fn kill(&self) {
+        self.meetings.kill();
+    }
+
+    /// The daemon started again on the same disk and clock, which takes up what it finds.
+    fn again(&self, engine: FakeEngine) -> Desk {
+        let desk = desk_in(
+            self.places.clone(),
+            Arc::clone(&self.clock),
+            Source::default(),
+            Source::default(),
+            engine,
+            Arc::new(Mutex::new(State::Idle)),
+            false,
+        );
+        desk.meetings.recover();
+        desk
+    }
+
+    /// Moves both clocks, as a sleep or a gap does.
+    fn later(&self, ms: i64) {
+        self.clock.wall.fetch_add(ms, Ordering::SeqCst);
+        self.clock.since_boot.fetch_add(ms, Ordering::SeqCst);
+    }
+
     fn store(&self) -> Store {
         Store::open(&self.places.join("meetings.db")).unwrap()
     }
@@ -408,7 +546,7 @@ fn a_long_talk_with_pauses_on_both_tracks_is_written_once_each_on_its_track() {
             .lock()
             .unwrap()
             .iter()
-            .all(|n| *n <= 12 * S)
+            .all(|n| *n <= 11 * S)
     );
     assert!(
         computer_said.len() > 3,
@@ -633,13 +771,13 @@ fn paused_and_resumed_nothing_is_heard_in_between_and_the_pause_is_its_turn() {
     );
     let id = desk.meetings.start("", false).unwrap().meeting;
     desk.mic.say(&sentence("alpha"));
-    desk.clock.store(T0 + 60_000, Ordering::SeqCst);
+    desk.clock.wall.store(T0 + 60_000, Ordering::SeqCst);
     assert_eq!(desk.meetings.pause().unwrap().status, "paused");
     wait_until("the tracks to close", || {
         desk.mic.open_now.load(Ordering::SeqCst) == 0
             && desk.computer.open_now.load(Ordering::SeqCst) == 0
     });
-    desk.clock.store(T0 + 180_000, Ordering::SeqCst);
+    desk.clock.wall.store(T0 + 180_000, Ordering::SeqCst);
     assert_eq!(desk.meetings.resume().unwrap().status, "recording");
     assert_eq!(desk.mic.opened.load(Ordering::SeqCst), 2);
     desk.mic.say(&sentence("bravo"));
@@ -801,12 +939,12 @@ fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
     assert_eq!(
         start,
         format!(
-            r#"{{"meeting":1,"title":"Planning","status":"recording","started_at":"{started}","ended_at":null,"last":0,"behind_s":0}}"#
+            r#"{{"meeting":1,"title":"Planning","status":"recording","started_at":"{started}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false}}"#
         )
     );
     assert!(started.ends_with(":00"), "{started}");
     assert_eq!(desk.meetings.answer("status"), start);
-    desk.clock.store(T0 + 60_000, Ordering::SeqCst);
+    desk.clock.wall.store(T0 + 60_000, Ordering::SeqCst);
     assert_eq!(
         desk.meetings.answer("stop"),
         start.replace("recording", "finishing")
@@ -832,7 +970,7 @@ fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
     assert_eq!(
         desk.meetings.answer("start"),
         format!(
-            r#"{{"meeting":2,"title":null,"status":"recording","started_at":"{}","ended_at":null,"last":0,"behind_s":0}}"#,
+            r#"{{"meeting":2,"title":null,"status":"recording","started_at":"{}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false}}"#,
             iso(T0 + 60_000)
         )
     );
@@ -886,4 +1024,685 @@ fn the_engine_is_loaded_once_for_the_meeting_and_unloaded_with_it() {
     desk.finish();
     assert_eq!(desk.engine.started.load(Ordering::SeqCst), 1);
     assert_eq!(desk.engine.loaded.load(Ordering::SeqCst), 0);
+}
+
+// #75: a meeting survives a crash, a sleep, a power cut and a failing engine.
+
+fn missed(turns: &[Turn]) -> Vec<&Turn> {
+    turns.iter().filter(|t| t.kind == Kind::Missed).collect()
+}
+
+fn files(folder: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(folder)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+impl Desk {
+    fn wait_status(&self, status: &str) {
+        wait_until(&format!("the meeting to be {status}"), || {
+            self.meetings
+                .status()
+                .unwrap()
+                .is_some_and(|r| r.status == status)
+        });
+    }
+
+    fn the_turn(&self, id: i64, text: &str) -> Turn {
+        self.turns(id)
+            .into_iter()
+            .find(|t| t.text == text)
+            .unwrap_or_else(|| panic!("no turn {text:?}"))
+    }
+}
+
+#[test]
+fn the_daemon_killed_in_the_middle_takes_the_same_meeting_up_and_writes_what_was_left_once() {
+    let gate = Gate::closed();
+    let desk = desk(
+        "killed-recording",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            gate: Some(Arc::clone(&gate)),
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("Planning", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha bravo"));
+    desk.mic.say(&quiet(1.0));
+    desk.computer.say(&sentence("delta"));
+    desk.computer.say(&quiet(1.0));
+    // Being said when the daemon dies: only its `.open` file is on the disk.
+    desk.mic.held.store(true, Ordering::SeqCst);
+    desk.mic.say(&sentence("charlie"));
+    desk.kill();
+    gate.open();
+    // The last write of the open piece was cut in the middle of a sample.
+    let mic = desk.sound(id).join("mic");
+    let open = files(&mic)
+        .into_iter()
+        .find(|f| f.ends_with(".open"))
+        .expect("the open piece is on the disk");
+    let mut file = File::options().append(true).open(mic.join(open)).unwrap();
+    file.write_all(&[7]).unwrap();
+    drop(file);
+
+    desk.later(20_000);
+    let again = desk.again(FakeEngine::default());
+    again.wait_status("recording");
+    assert_eq!(again.meetings.status().unwrap().unwrap().meeting, id);
+    again.mic.say(&sentence("echo"));
+    again.mic.say(&quiet(1.0));
+    again.finish();
+
+    let turns = again.turns(id);
+    assert_eq!(
+        sorted(said(&turns)),
+        [
+            (Some(0), "alpha bravo".into()),
+            (Some(0), "charlie".into()),
+            (Some(0), "echo".into()),
+            (Some(1), "delta".into()),
+        ]
+    );
+    let gap = missed(&turns);
+    assert_eq!(gap.len(), 1, "{turns:?}");
+    assert_eq!(gap[0].ended_at, T0 + 20_000);
+    assert!(gap[0].started_at < gap[0].ended_at, "{gap:?}");
+    assert!(gap[0].voice.is_none());
+    let charlie = again.the_turn(id, "charlie");
+    assert!(gap[0].started_at >= charlie.ended_at, "{gap:?} {charlie:?}");
+    assert!(again.the_turn(id, "echo").started_at >= T0 + 20_000);
+    assert_eq!(again.store().meetings().unwrap().len(), 1);
+    assert!(!again.sound(id).exists(), "nothing of the sound is left");
+}
+
+#[test]
+fn the_daemon_killed_while_paused_takes_the_meeting_up_paused() {
+    let desk = desk(
+        "killed-paused",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    wait_until("alpha to be written", || desk.turns(id).len() == 1);
+    desk.clock.wall.store(T0 + 60_000, Ordering::SeqCst);
+    desk.meetings.pause().unwrap();
+    desk.kill();
+
+    desk.later(30_000);
+    let again = desk.again(FakeEngine::default());
+    again.wait_status("paused");
+    assert_eq!(again.mic.opened.load(Ordering::SeqCst), 0);
+    again.clock.wall.store(T0 + 120_000, Ordering::SeqCst);
+    assert_eq!(again.meetings.resume().unwrap().status, "recording");
+    again.mic.say(&sentence("bravo"));
+    again.mic.say(&quiet(1.0));
+    again.finish();
+
+    let turns = again.turns(id);
+    assert_eq!(
+        said(&turns),
+        [(Some(0), "alpha".into()), (Some(0), "bravo".into())]
+    );
+    let pauses: Vec<_> = turns
+        .iter()
+        .filter(|t| t.kind == Kind::Pause)
+        .map(|t| (t.started_at, t.ended_at))
+        .collect();
+    assert_eq!(pauses, [(T0 + 60_000, T0 + 120_000)]);
+    // Nothing was to be heard while it was paused: nothing was missed.
+    assert!(missed(&turns).is_empty(), "{turns:?}");
+}
+
+#[test]
+fn the_daemon_killed_while_finishing_writes_what_was_left_and_ends_at_the_stop() {
+    let gate = Gate::closed();
+    let desk = desk(
+        "killed-finishing",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            gate: Some(Arc::clone(&gate)),
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    desk.computer.say(&sentence("bravo"));
+    desk.computer.say(&quiet(1.0));
+    desk.clock.wall.store(T0 + 60_000, Ordering::SeqCst);
+    desk.meetings.stop().unwrap();
+    desk.kill();
+    gate.open();
+
+    desk.later(10_000);
+    let again = desk.again(FakeEngine::default());
+    again.wait_done(id);
+    let meeting = again.store().meeting(id).unwrap().unwrap();
+    assert_eq!(
+        (meeting.status, meeting.ended_at),
+        (Status::Done, Some(T0 + 60_000))
+    );
+    let turns = again.turns(id);
+    assert_eq!(
+        sorted(said(&turns)),
+        [(Some(0), "alpha".into()), (Some(1), "bravo".into())]
+    );
+    assert!(missed(&turns).is_empty(), "{turns:?}");
+    assert_eq!(again.meetings.status(), Ok(None));
+}
+
+#[test]
+fn killed_while_a_piece_is_decoded_the_piece_is_written_once() {
+    let gate = Gate::closed();
+    let desk = desk(
+        "killed-decoding",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            gate: Some(Arc::clone(&gate)),
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    wait_until("the engine to be started for the piece", || {
+        desk.engine.started.load(Ordering::SeqCst) == 1
+    });
+    // Killed while the engine decodes it: its answer comes to nobody.
+    desk.kill();
+    gate.open();
+    let again = desk.again(FakeEngine::default());
+    again.wait_status("recording");
+    again.finish();
+    assert_eq!(said(&again.turns(id)), [(Some(0), "alpha".into())]);
+}
+
+#[test]
+fn killed_after_a_piece_is_written_and_before_it_is_erased_it_is_not_written_twice() {
+    let desk = desk(
+        "killed-written",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    wait_until("alpha to be written", || desk.turns(id).len() == 1);
+    wait_until("its sound to be erased", || {
+        files(&desk.sound(id).join("mic")).is_empty()
+    });
+    desk.kill();
+    // As if the daemon had died between the turn and the erasing.
+    let alpha = desk.the_turn(id, "alpha");
+    std::fs::write(
+        desk.sound(id)
+            .join("mic")
+            .join(format!("{}.pcm", alpha.started_at)),
+        pcm_bytes(&sentence("alpha")),
+    )
+    .unwrap();
+    let again = desk.again(FakeEngine::default());
+    again.wait_status("recording");
+    again.finish();
+    assert_eq!(said(&again.turns(id)), [(Some(0), "alpha".into())]);
+}
+
+#[test]
+fn started_again_after_more_than_five_minutes_the_meeting_is_cut_with_everything_recorded() {
+    let desk = desk(
+        "five-minutes",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            gate: Some(Gate::closed()),
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    desk.mic.say(&sentence("bravo"));
+    desk.kill();
+
+    desk.later(6 * 60_000);
+    let gate = Gate::closed();
+    let again = desk.again(FakeEngine {
+        gate: Some(Arc::clone(&gate)),
+        ..FakeEngine::default()
+    });
+    again.wait_status("finishing");
+    // What it recorded is written first: a new meeting is told why it waits.
+    let refused = again.meetings.start("", false).unwrap_err();
+    assert!(
+        refused.contains(&format!("meeting {id} is finishing")),
+        "{refused}"
+    );
+    assert_eq!(again.mic.opened.load(Ordering::SeqCst), 0);
+    gate.open();
+    again.wait_done(id);
+
+    let meeting = again.store().meeting(id).unwrap().unwrap();
+    assert_eq!(meeting.status, Status::Cut);
+    let turns = again.turns(id);
+    assert_eq!(
+        said(&turns),
+        [(Some(0), "alpha".into()), (Some(0), "bravo".into())]
+    );
+    let bravo = again.the_turn(id, "bravo");
+    let ended = meeting.ended_at.unwrap();
+    assert!(ended >= bravo.ended_at && ended < T0 + 60_000, "{ended}");
+    assert!(missed(&turns).is_empty(), "{turns:?}");
+    assert!(!again.sound(id).exists());
+    assert!(again.meetings.start("", false).is_ok());
+    again.finish();
+}
+
+#[test]
+fn started_again_after_the_machine_restarted_the_meeting_is_cut_with_everything_recorded() {
+    let desk = desk(
+        "restarted",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            gate: Some(Gate::closed()),
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.computer.say(&sentence("alpha"));
+    desk.computer.say(&quiet(1.0));
+    desk.kill();
+
+    *desk.clock.boot.lock().unwrap() = "second boot".into();
+    desk.clock.wall.fetch_add(30_000, Ordering::SeqCst);
+    desk.clock.since_boot.store(10_000, Ordering::SeqCst);
+    let again = desk.again(FakeEngine::default());
+    again.wait_done(id);
+    let meeting = again.store().meeting(id).unwrap().unwrap();
+    assert_eq!(meeting.status, Status::Cut);
+    assert!(meeting.ended_at.unwrap() < T0 + 30_000);
+    assert_eq!(said(&again.turns(id)), [(Some(1), "alpha".into())]);
+    assert_eq!(again.mic.opened.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_sleep_is_one_missed_turn_as_long_as_it_then_the_meeting_goes_on() {
+    let desk = desk(
+        "sleep",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.later(60_000);
+    desk.mic.say(&sentence("bravo"));
+    desk.mic.say(&quiet(1.0));
+    desk.computer.say(&quiet(1.0));
+    desk.finish();
+    let turns = desk.turns(id);
+    // The piece open when the machine slept is closed at its last sound.
+    assert_eq!(
+        said(&turns),
+        [(Some(0), "alpha".into()), (Some(0), "bravo".into())]
+    );
+    let gap = missed(&turns);
+    assert_eq!(gap.len(), 1, "both tracks slept, once: {turns:?}");
+    let length = gap[0].ended_at - gap[0].started_at;
+    assert!((59_000..=60_000).contains(&length), "{length}");
+    let apart = desk.the_turn(id, "bravo").started_at - desk.the_turn(id, "alpha").ended_at;
+    assert!(apart >= 59_000, "{apart}");
+}
+
+#[test]
+fn a_hole_of_a_minute_in_one_track_does_not_shift_what_is_said_after_it() {
+    let desk = desk(
+        "hole",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    // The track gives nothing for a minute, then its sound again.
+    desk.later(60_000);
+    desk.mic.say(&sentence("bravo"));
+    desk.mic.say(&quiet(1.0));
+    desk.finish();
+    let alpha = desk.the_turn(id, "alpha");
+    let bravo = desk.the_turn(id, "bravo");
+    let apart = bravo.started_at - alpha.ended_at;
+    assert!((59_000..90_000).contains(&apart), "{apart}");
+}
+
+#[test]
+fn the_microphone_changed_the_recording_goes_on_with_the_new_one() {
+    let desk = desk(
+        "mic-changed",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.unplug();
+    wait_until("the new microphone to be opened", || {
+        desk.mic.opened.load(Ordering::SeqCst) == 2
+    });
+    desk.mic.say(&sentence("bravo"));
+    desk.mic.say(&quiet(1.0));
+    desk.finish();
+    let turns = desk.turns(id);
+    assert_eq!(
+        said(&turns),
+        [(Some(0), "alpha".into()), (Some(0), "bravo".into())]
+    );
+    assert!(missed(&turns).is_empty(), "{turns:?}");
+}
+
+#[test]
+fn the_output_changed_the_recording_goes_on_with_the_new_one() {
+    let desk = desk(
+        "output-changed",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.computer.say(&sentence("alpha"));
+    desk.computer.say(&quiet(1.0));
+    desk.computer.unplug();
+    wait_until("the new output to be opened", || {
+        desk.computer.opened.load(Ordering::SeqCst) == 2
+    });
+    desk.computer.say(&sentence("bravo"));
+    desk.computer.say(&quiet(1.0));
+    desk.finish();
+    let turns = desk.turns(id);
+    assert_eq!(
+        said(&turns),
+        [(Some(1), "alpha".into()), (Some(1), "bravo".into())]
+    );
+    assert!(missed(&turns).is_empty(), "{turns:?}");
+}
+
+#[test]
+fn the_microphone_gone_and_back_what_was_not_heard_is_missed_and_the_other_track_goes_on() {
+    let desk = desk(
+        "mic-gone",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    desk.mic.gone.store(true, Ordering::SeqCst);
+    desk.mic.unplug();
+    desk.computer.say(&sentence("bravo"));
+    desk.computer.say(&quiet(1.0));
+    desk.later(30_000);
+    desk.mic.gone.store(false, Ordering::SeqCst);
+    wait_until("the microphone to be opened again", || {
+        desk.mic.opened.load(Ordering::SeqCst) == 2
+    });
+    desk.mic.say(&sentence("charlie"));
+    desk.mic.say(&quiet(1.0));
+    desk.finish();
+    let turns = desk.turns(id);
+    assert_eq!(
+        sorted(said(&turns)),
+        [
+            (Some(0), "alpha".into()),
+            (Some(0), "charlie".into()),
+            (Some(1), "bravo".into()),
+        ]
+    );
+    let gap = missed(&turns);
+    assert_eq!(gap.len(), 1, "{turns:?}");
+    let length = gap[0].ended_at - gap[0].started_at;
+    assert!((29_000..=30_000).contains(&length), "{length}");
+    let apart = desk.the_turn(id, "charlie").started_at - desk.the_turn(id, "alpha").ended_at;
+    assert!(apart >= 29_000, "{apart}");
+}
+
+#[test]
+fn an_engine_that_never_answers_makes_each_piece_a_missed_turn_and_the_meeting_goes_on() {
+    let desk = desk(
+        "hang",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            hang: true,
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    desk.mic.say(&sentence("bravo"));
+    desk.mic.say(&quiet(1.0));
+    desk.finish();
+    let turns = desk.turns(id);
+    let gap = missed(&turns);
+    assert_eq!(gap.len(), 2, "{turns:?}");
+    assert!(
+        gap.iter()
+            .all(|t| t.voice == Some(0) && t.ended_at > t.started_at)
+    );
+    // Each piece is tried again on a fresh engine before it is given up.
+    assert_eq!(desk.engine.pieces.lock().unwrap().len(), 4);
+    assert_eq!(desk.engine.started.load(Ordering::SeqCst), 4);
+    assert_eq!(desk.engine.loaded.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_engine_that_dies_on_a_piece_misses_that_piece_only() {
+    let desk = desk(
+        "dies",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            dies_on: Some("bravo"),
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    for words in ["alpha", "bravo", "charlie"] {
+        desk.mic.say(&sentence(words));
+        desk.mic.say(&quiet(1.0));
+    }
+    desk.finish();
+    let turns = desk.turns(id);
+    assert_eq!(
+        said(&turns),
+        [(Some(0), "alpha".into()), (Some(0), "charlie".into())]
+    );
+    let gap = missed(&turns);
+    assert_eq!(gap.len(), 1, "{turns:?}");
+    assert!(gap[0].started_at > desk.the_turn(id, "alpha").ended_at);
+    assert!(gap[0].ended_at < desk.the_turn(id, "charlie").started_at);
+}
+
+#[test]
+fn an_engine_that_answers_nothing_for_a_long_piece_is_started_again_and_the_piece_written() {
+    let desk = desk(
+        "tired",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            tired_after: Some(1),
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    let long = "bravo charlie delta echo foxtrot golf hotel india juliett kilo";
+    desk.mic.say(&sentence(long));
+    desk.mic.say(&quiet(1.0));
+    desk.finish();
+    assert_eq!(
+        said(&desk.turns(id)),
+        [(Some(0), "alpha".into()), (Some(0), long.into())]
+    );
+    assert_eq!(desk.engine.started.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn ten_minutes_of_music_do_not_start_the_engine_again_and_again() {
+    let desk = desk(
+        "music",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    // Loud enough to be cut into pieces, with no word in it.
+    let mut music: Vec<i16> = Vec::new();
+    while music.len() < 600 * S {
+        music.extend((0..S).map(|i| if i % 2 == 0 { 300 } else { -300 }));
+        music.extend(quiet(0.3));
+    }
+    desk.computer.say(&music);
+    desk.computer.say(&quiet(1.0));
+    desk.finish();
+    let pieces = desk.engine.pieces.lock().unwrap().len();
+    assert!(pieces > 40, "{pieces}");
+    assert!(desk.engine.started.load(Ordering::SeqCst) <= 2);
+    let turns = desk.turns(id);
+    assert_eq!(said(&turns), [(Some(0), "alpha".into())]);
+    assert!(missed(&turns).is_empty());
+}
+
+#[test]
+fn a_piece_that_cannot_be_kept_on_a_full_disk_is_a_missed_turn() {
+    if rustix::process::geteuid().is_root() {
+        // Root writes into a folder that is not writable: the disk cannot be made to refuse.
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let desk = desk(
+        "full",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let mic = desk.sound(id).join("mic");
+    let mode = |m| std::fs::set_permissions(&mic, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    mode(0o700);
+    desk.mic.say(&sentence("bravo"));
+    desk.mic.say(&quiet(1.0));
+    desk.finish();
+    let turns = desk.turns(id);
+    assert_eq!(said(&turns), [(Some(0), "bravo".into())]);
+    let gap = missed(&turns);
+    assert_eq!(gap.len(), 1, "{turns:?}");
+    assert_eq!(gap[0].voice, Some(0));
+    assert!(gap[0].ended_at > gap[0].started_at);
+}
+
+#[test]
+fn the_sound_is_erased_after_a_crash() {
+    let desk = desk(
+        "erased-crash",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            gate: Some(Gate::closed()),
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    desk.mic.say(&sentence("bravo"));
+    desk.kill();
+    desk.later(6 * 60_000);
+    let again = desk.again(FakeEngine::default());
+    again.wait_done(id);
+    assert!(!again.sound(id).exists());
+    assert_eq!(files(&again.places.join("meetings")), Vec::<String>::new());
+    assert!(!again.places.join("meeting-audio").exists());
+    assert_eq!(again.store().meeting(id).unwrap().unwrap().audio_path, None);
+}
+
+/// The samples of a WAV file of 16 kHz mono G.711 µ-law, with its header checked.
+fn mulaw_wav(path: &Path) -> Vec<i16> {
+    let bytes = std::fs::read(path).unwrap();
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap());
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert_eq!(u32_at(4) as usize, bytes.len() - 8);
+    assert_eq!(&bytes[8..16], b"WAVEfmt ");
+    // µ-law, one channel, 16 kHz, 8 bits.
+    assert_eq!(
+        (u16_at(20), u16_at(22), u32_at(24), u16_at(34)),
+        (7, 1, 16_000, 8)
+    );
+    let data = bytes.windows(4).position(|w| w == b"data").unwrap();
+    assert_eq!(u32_at(data + 4) as usize, bytes.len() - data - 8);
+    bytes[data + 8..]
+        .iter()
+        .map(|&u| {
+            let u = !u;
+            let magnitude = ((i32::from(u & 0x0f) << 3) + 0x84) << ((u >> 4) & 7);
+            let x = magnitude - 0x84;
+            (if u & 0x80 != 0 { -x } else { x }) as i16
+        })
+        .collect()
+}
+
+#[test]
+fn kept_when_asked_the_whole_sound_is_played_back() {
+    let desk = desk_keeping("kept");
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&quiet(1.0));
+    desk.mic.say(&sentence("alpha bravo"));
+    desk.mic.say(&quiet(1.0));
+    desk.computer.say(&sentence("charlie"));
+    desk.computer.say(&quiet(1.0));
+    desk.mic.say(&sentence("delta"));
+    desk.mic.say(&quiet(1.0));
+    desk.finish();
+    let kept = desk
+        .store()
+        .meeting(id)
+        .unwrap()
+        .unwrap()
+        .audio_path
+        .unwrap();
+    assert_eq!(kept, desk.places.join("meeting-audio").join(id.to_string()));
+    assert_eq!(files(&kept), ["computer.wav", "mic.wav"]);
+    let mic = mulaw_wav(&kept.join("mic.wav"));
+    // Four seconds said, and the silence heard between.
+    assert!(mic.len() >= 4 * S, "{}", mic.len());
+    assert_eq!(hear(&mic), "alpha bravo delta");
+    assert_eq!(hear(&mulaw_wav(&kept.join("computer.wav"))), "charlie");
+    assert!(
+        !desk.sound(id).exists(),
+        "the pieces are erased all the same"
+    );
 }

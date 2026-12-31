@@ -21,6 +21,13 @@ pub trait Microphone: Send + Sync {
 pub trait Capture: Send {
     /// Blocks until `buf` is full; fewer samples only at the end, 0 once the capture ended.
     fn read(&mut self, buf: &mut [i16]) -> io::Result<usize>;
+
+    /// As `read`, but a capture that gives nothing for `stall` is an error (`TimedOut`): a
+    /// device gone may leave its recorder running and silent.
+    fn read_timeout(&mut self, buf: &mut [i16], stall: Duration) -> io::Result<usize> {
+        let _ = stall;
+        self.read(buf)
+    }
 }
 
 /// The default PipeWire source, through `pw-record`: no audio library to link, and the
@@ -135,11 +142,24 @@ impl PwCapture {
     }
 }
 
-impl Capture for PwCapture {
-    fn read(&mut self, buf: &mut [i16]) -> io::Result<usize> {
+impl PwCapture {
+    fn read_within(&mut self, buf: &mut [i16], stall: Option<Duration>) -> io::Result<usize> {
         let mut bytes = vec![0u8; buf.len() * 2];
         let mut filled = 0;
         while filled < bytes.len() {
+            if let Some(stall) = stall {
+                let timeout = rustix::time::Timespec::try_from(stall).map_err(io::Error::other)?;
+                let mut fds = [rustix::event::PollFd::new(
+                    &self.stdout,
+                    rustix::event::PollFlags::IN,
+                )];
+                if rustix::event::poll(&mut fds, Some(&timeout))? == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("pw-record gave no sound for {} s", stall.as_secs()),
+                    ));
+                }
+            }
             match self.stdout.read(&mut bytes[filled..])? {
                 0 => break,
                 n => filled += n,
@@ -153,6 +173,16 @@ impl Capture for PwCapture {
             *sample = i16::from_le_bytes(*pair);
         }
         Ok(filled / 2)
+    }
+}
+
+impl Capture for PwCapture {
+    fn read(&mut self, buf: &mut [i16]) -> io::Result<usize> {
+        self.read_within(buf, None)
+    }
+
+    fn read_timeout(&mut self, buf: &mut [i16], stall: Duration) -> io::Result<usize> {
+        self.read_within(buf, Some(stall))
     }
 }
 
@@ -404,5 +434,29 @@ mod tests {
         let mut buf = [1; 320];
         assert_eq!(capture.read(&mut buf).unwrap(), 320);
         assert_eq!(capture.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_recorder_that_gives_no_sound_is_said_to_have_stalled() {
+        let mut capture = spawn_fake("stalled", "exec sleep 10");
+        let started = Instant::now();
+        let error = capture
+            .read_timeout(&mut [0; 160], Duration::from_millis(100))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_recorder_that_gives_its_sound_in_time_is_read_whole() {
+        let mut capture = spawn_fake("in-time", "head -c 640 /dev/zero; exec sleep 10");
+        let mut buf = [1; 320];
+        assert_eq!(
+            capture
+                .read_timeout(&mut buf, Duration::from_secs(5))
+                .unwrap(),
+            320
+        );
+        assert_eq!(buf, [0; 320]);
     }
 }

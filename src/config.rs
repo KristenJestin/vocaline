@@ -68,6 +68,12 @@ impl Dirs {
         self.data.join("meetings")
     }
 
+    /// The whole sound of each meeting, when `[meeting] keep_audio` asks for it: a folder per
+    /// meeting.
+    pub fn meetings_kept_audio(&self) -> PathBuf {
+        self.data.join("meeting-audio")
+    }
+
     /// Kept once the user has said, in a terminal, that the people of their meetings are told.
     pub fn meeting_told_file(&self) -> PathBuf {
         self.data.join("meeting-told")
@@ -118,6 +124,9 @@ pub struct MediaConfig {
 pub struct MeetingConfig {
     /// Where the engine of a meeting runs. The model is the one of `[engine]`.
     pub backend: Backend,
+    /// Keep the whole sound of each meeting beside the text; off, nothing of the sound is left
+    /// once a meeting is written.
+    pub keep_audio: bool,
 }
 
 impl Default for MeetingConfig {
@@ -126,6 +135,7 @@ impl Default for MeetingConfig {
         // with (#65).
         MeetingConfig {
             backend: Backend::Cpu,
+            keep_audio: false,
         }
     }
 }

@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 const THREADS: u32 = 4;
 /// How long the model may take to load.
 const LOADING: Duration = Duration::from_secs(300);
+/// How long a piece may take to be answered: a piece is 11 s at most, which a busy laptop decodes
+/// in well under this. An engine that has not answered by then is stuck, and started again.
+const ANSWER: Duration = Duration::from_secs(120);
+/// How long the engine may take to say whether it is loaded.
+const HEALTH: Duration = Duration::from_secs(5);
 /// Lines of the engine's diagnostics kept to explain a failure.
 const KEPT_DIAGNOSTICS: usize = 5;
 
@@ -142,7 +147,7 @@ impl Running {
     fn wait_loaded(&mut self) -> io::Result<()> {
         let deadline = Instant::now() + LOADING;
         loop {
-            if let Ok((200, _)) = request(self.port, "GET", "/health", "", &[]) {
+            if let Ok((200, _)) = request(self.port, "GET", "/health", "", &[], HEALTH) {
                 return Ok(());
             }
             if let Some(status) = self.child.try_wait()? {
@@ -165,7 +170,14 @@ impl Running {
 impl Server for Running {
     fn transcribe(&mut self, pcm: &[i16]) -> io::Result<String> {
         let (content_type, body) = form(pcm);
-        match request(self.port, "POST", "/inference", &content_type, &body)? {
+        match request(
+            self.port,
+            "POST",
+            "/inference",
+            &content_type,
+            &body,
+            ANSWER,
+        )? {
             (200, body) => text_of(&body),
             (status, body) => Err(io::Error::other(format!(
                 "the engine answered {status}: {}",
@@ -235,15 +247,18 @@ fn wav(pcm: &[i16]) -> Vec<u8> {
 }
 
 /// One HTTP/1.1 request to the engine, which closes the connection after its answer: the status
-/// and the body.
+/// and the body. An engine silent for `timeout` is an error (`TimedOut` or `WouldBlock`).
 fn request(
     port: u16,
     method: &str,
     path: &str,
     content_type: &str,
     body: &[u8],
+    timeout: Duration,
 ) -> io::Result<(u16, Vec<u8>)> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     let mut head = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\
          Content-Length: {}\r\n",
@@ -398,7 +413,8 @@ mod tests {
               {\"text\":\" Bonjour \\u00e0 tous.\"}",
         );
         let (content_type, body) = form(&[1, 2, 3]);
-        let (status, answer) = request(port, "POST", "/inference", &content_type, &body).unwrap();
+        let (status, answer) =
+            request(port, "POST", "/inference", &content_type, &body, ANSWER).unwrap();
         assert_eq!(status, 200);
         assert_eq!(text_of(&answer).unwrap(), "Bonjour à tous.");
         let asked = String::from_utf8_lossy(&asked.join().unwrap()).into_owned();
@@ -423,8 +439,28 @@ mod tests {
     fn an_engine_that_refuses_a_piece_says_why() {
         let (port, _) =
             one_answer(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 9\r\n\r\nloading..");
-        let (status, body) = request(port, "GET", "/health", "", &[]).unwrap();
+        let (status, body) = request(port, "GET", "/health", "", &[], HEALTH).unwrap();
         assert_eq!((status, &body[..]), (503, &b"loading.."[..]));
+    }
+
+    #[test]
+    fn an_engine_that_never_answers_is_given_up_after_its_time() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // It takes the request, and says nothing.
+        let held = thread::spawn(move || listener.accept().unwrap());
+        let started = Instant::now();
+        let error =
+            request(port, "GET", "/health", "", &[], Duration::from_millis(100)).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(held.join());
     }
 
     #[test]

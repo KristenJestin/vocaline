@@ -1,5 +1,7 @@
 //! Where a track of a meeting is cut into pieces, live: a piece closes at 0.8 s of quiet, and
-//! before it passes 12 s it is cut at its last short quiet (#65 measured both).
+//! before it passes 11 s it is cut at its last short quiet (#65 measured both at 12 s; #75 found
+//! that crispasr 0.8.61 answers nothing, every time and on a fresh server, for some pieces longer
+//! than about 11.4 s, and always answered those of 11.4 s and less).
 //!
 //! What is speech is told by loudness against the track's own noise floor: the quietest 10 ms of
 //! the last 3 s. It costs nothing next to the decoding and needs no model nor library; Silero
@@ -13,7 +15,7 @@ const FRAME: usize = SAMPLE_RATE as usize / 100;
 /// The quiet that closes a piece.
 const CLOSE: usize = SAMPLE_RATE as usize * 8 / 10;
 /// The length a piece does not pass.
-const LONGEST: usize = SAMPLE_RATE as usize * 12;
+const LONGEST: usize = SAMPLE_RATE as usize * 11;
 /// A quiet this long inside a piece is where a piece too long is cut.
 const SHORT_QUIET: usize = SAMPLE_RATE as usize / 5;
 /// Sound kept before the first speech and after the last, so no word loses its edge.
@@ -172,7 +174,7 @@ impl Cutter {
                     ..open
                 })
             }
-            // Speech with no quiet in it for 12 s: cut where it is.
+            // Speech with no quiet in it for 11 s: cut where it is.
             None => close(open),
         }
     }
@@ -251,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn a_piece_never_passes_twelve_seconds_and_is_cut_at_its_last_short_quiet() {
+    fn a_piece_never_passes_eleven_seconds_and_is_cut_at_its_last_short_quiet() {
         let pieces = cut(&[
             speech(5.0),
             quiet(0.4),
@@ -261,7 +263,7 @@ mod tests {
             quiet(1.0),
         ]);
         assert_eq!(pieces.len(), 2);
-        assert!(pieces.iter().all(|p| p.samples.len() <= LONGEST));
+        assert!(pieces.iter().all(|p| p.samples.len() <= 11 * S));
         // Cut in the middle of the second quiet; nothing lost or doubled between the two.
         assert_eq!(seconds(pieces[1].start as usize), 10.55);
         assert_eq!(
@@ -271,12 +273,12 @@ mod tests {
     }
 
     #[test]
-    fn speech_with_no_quiet_is_cut_at_twelve_seconds_without_losing_a_sample() {
+    fn speech_with_no_quiet_is_cut_at_eleven_seconds_without_losing_a_sample() {
         let pieces = cut(&[speech(30.0)]);
         assert_eq!(pieces.len(), 3);
         let total: usize = pieces.iter().map(|p| p.samples.len()).sum();
         assert_eq!(total, 30 * S);
-        assert_eq!(pieces[1].start as usize, 12 * S);
+        assert_eq!(pieces[1].start as usize, 11 * S);
     }
 
     #[test]

@@ -11,24 +11,56 @@
 //! place: while a dictation listens, the microphone track hears silence, and while a dictation
 //! runs, nothing is decoded.
 //!
+//! # What it survives
+//!
+//! - **The daemon dies** (a crash, `kill -9`, a SIGTERM: the service stopped, the session
+//!   closed): the daemon started again takes the meeting up (`recover`, on a thread of its own,
+//!   so the socket and a dictation do not wait), in the state it was in. If recording, a turn
+//!   `missed` covers the time from its last sound to now, and the tracks are opened again. If the
+//!   machine started again in between, or nothing was heard of it for more than 5 minutes, it is
+//!   cut instead: `finishing` while what it recorded is written, then `cut`, ended at its last
+//!   sound; a `start` meanwhile is refused, and says so.
+//! - **A hole in a track** (a sleep, a device gone): a track is dated by its samples, from a time
+//!   read on the clock that counts a sleep. A track that falls behind that clock by more than
+//!   3 s more than it ever was has a hole: its open piece is closed, a turn `missed` as long as
+//!   the hole is written (once, if both tracks had it), and what follows is dated after it.
+//! - **A track that ends, fails, or gives nothing for 5 s** is opened again until it works: the
+//!   new default device is recorded; the time it was not heard is a hole.
+//! - **The engine fails on a piece** (an error, no answer in 2 minutes): the piece is tried again
+//!   on a fresh engine, then is a turn `missed` of its voice. A piece of 3 s or more with no word
+//!   is tried once more on a fresh engine; if that one finds no word either, an empty answer is
+//!   believed for 10 minutes, so music does not start the engine again and again.
+//! - **A piece that cannot be put on the disk** (a full disk) is a turn `missed` of its voice.
+//!
 //! # On the disk
 //!
-//! Everything a daemon started again needs to take a meeting up (#75) is in the store and in its
+//! Everything a daemon started again needs to take a meeting up is in the store and in its
 //! folder, `$XDG_DATA_HOME/vocaline/meetings/<meeting>/`, private to its owner:
 //!
-//! - `meeting.json`: `{"meeting":12,"started_at":<ms>,"room":false}`, written at the start.
+//! - `meeting.json`: `{"meeting":12,"started_at":<ms>,"room":false,"boot":"<boot id>",
+//!   "paused_at":null,"stopped_at":null,"cut":false}`, written whole at the start and again when
+//!   it is paused (`paused_at`: a pause has no sound to date it), resumed, stopped (`stopped_at`)
+//!   or cut (`cut`, and its last sound as `stopped_at`).
+//! - `alive`: the time, rewritten every second while the meeting goes on, not synced.
 //! - `mic/` and `computer/`, one per track; the voice of `mic` is 0 (`Me`), none with `room`; the
 //!   voice of `computer` is 1.
 //! - in each, `<ms>.open`: the piece being recorded, as it grows; `<ms>.pcm`: a closed piece, not
 //!   yet written. Raw 16 kHz mono signed 16-bit little-endian; `<ms>` is the wall-clock time of its
 //!   first sample, in milliseconds since the Unix epoch, and its length gives its end. A `.pcm`
 //!   is written whole, then renamed, then its `.open` removed: a `.pcm` wins over an `.open` of
-//!   the same name.
+//!   the same name. An `.open` a crash left is a piece like a `.pcm`; half a sample at its end is
+//!   dropped.
 //! - A piece is erased once its turn is in the store. A piece whose turn is in the store but that
 //!   a crash left on the disk is the one the store has a turn of, of the same meeting, with its
-//!   voice and its `<ms>` as `started_at`: it is not written twice. A piece with no word has no
-//!   turn, and decoding it again writes nothing.
+//!   voice (none for the microphone of a room) and its `<ms>` as `started_at`: it is not written
+//!   twice. A piece with no word has no turn, and decoding it again writes nothing.
 //! - The folder goes with the meeting once everything is written.
+//!
+//! With `[meeting] keep_audio`, the whole sound of each track, as it was heard (pauses and holes
+//! left out), is also written to `$XDG_DATA_HOME/vocaline/meeting-audio/<meeting>/mic.wav` and
+//! `computer.wav`: G.711 µ-law, 8 bits at 16 kHz, which any player plays, appended as it comes;
+//! the lengths in their header are written when the meeting is over. The folder is the meeting's
+//! `audio_path`.
 
 mod cut;
 mod server;
@@ -39,12 +71,13 @@ use crate::audio::{Capture, Microphone, SAMPLE_RATE};
 use crate::events::State;
 use crate::meeting_store::{Ending, Kind, NewTurn, Status, Store};
 use crate::phrases::Fillers;
+use crate::stats::count_words;
 use crate::vocabulary::Vocabulary;
 use cut::Cutter;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs::{DirBuilder, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,17 +85,67 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-/// How long a decoding that failed waits before it is tried again: the piece stays on the disk.
-const RETRY: Duration = Duration::from_secs(5);
+/// How long an engine that could not start, or a turn that could not be written, waits before it
+/// is tried again: the piece stays on the disk.
+const RETRY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 5_000 });
+
+/// How often a track that cannot be opened is tried again.
+const REOPEN: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1_000 });
+
+/// A track that gives no sound for this long is opened again: its device may be gone.
+const STALL: Duration = Duration::from_secs(5);
+
+/// How often a meeting going on says on the disk that it is alive.
+const ALIVE: Duration = Duration::from_secs(1);
+
+/// A daemon started again this soon after the last sign of a meeting, on the same start of the
+/// machine, takes it up; later, nobody expects to be recorded any more and it is cut.
+const TAKE_UP_MS: i64 = 5 * 60_000;
+
+/// A track behind the clock by this much more than it ever was has a hole: a sleep, a device
+/// gone. Less is a busy machine that reads late what is waiting in the pipe.
+const HOLE_MS: i64 = 3_000;
+
+/// A piece this long that comes back with no word may be the engine's fault (#66 saw one): it
+/// is tried once more on a fresh engine.
+const LONG_PIECE: usize = 3 * SAMPLE_RATE as usize;
+
+/// After a fresh engine found no word either, an empty answer is believed this long: music or
+/// noise does not start the engine again and again.
+const BELIEVE_EMPTY_MS: i64 = 10 * 60_000;
 
 /// How often a decoding held back by a dictation looks again.
 const DICTATION_WAIT: Duration = Duration::from_millis(50);
 
-/// The time, in milliseconds since the Unix epoch; a test sets it by hand.
-pub type WallClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+/// The clocks of a meeting; a test sets them by hand.
+pub trait Clock: Send + Sync {
+    /// The time, in milliseconds since the Unix epoch.
+    fn now(&self) -> i64;
+    /// Milliseconds since the machine started, sleep included, and never set back: how long a
+    /// track was not heard.
+    fn since_boot(&self) -> i64;
+    /// What tells this start of the machine from the others.
+    fn boot(&self) -> String;
+}
 
-pub fn now_ms() -> i64 {
-    jiff::Timestamp::now().as_millisecond()
+/// The clocks of the machine.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> i64 {
+        jiff::Timestamp::now().as_millisecond()
+    }
+
+    fn since_boot(&self) -> i64 {
+        let t = rustix::time::clock_gettime(rustix::time::ClockId::Boottime);
+        t.tv_sec * 1000 + t.tv_nsec / 1_000_000
+    }
+
+    fn boot(&self) -> String {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .map(|id| id.trim().to_string())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +175,7 @@ pub struct Ports {
     /// The sound the computer plays.
     pub computer: Arc<dyn Microphone>,
     pub transcriber: Arc<dyn Transcriber>,
-    pub clock: WallClock,
+    pub clock: Arc<dyn Clock>,
 }
 
 /// Where a meeting is kept.
@@ -103,6 +186,8 @@ pub struct Places {
     pub sound: PathBuf,
     /// The user's vocabulary, read when a meeting starts.
     pub vocabulary: PathBuf,
+    /// Where the whole sound of each meeting is kept, one folder per meeting; none: it is not.
+    pub kept_audio: Option<PathBuf>,
 }
 
 /// A meeting as the commands show it (see docs/events.md). Times are ISO 8601 with the offset.
@@ -117,6 +202,8 @@ pub struct Report {
     pub last: i64,
     /// Seconds of sound heard and not yet written.
     pub behind_s: u64,
+    /// The whole sound stays on the disk once the text is written (`[meeting] keep_audio`).
+    pub keeps_sound: bool,
 }
 
 /// The time of `ms` where the machine is, with its offset.
@@ -141,6 +228,7 @@ impl Report {
             ended_at: meeting.ended_at.map(iso),
             last: meeting.last,
             behind_s: (behind + u64::from(SAMPLE_RATE) / 2) / u64::from(SAMPLE_RATE),
+            keeps_sound: meeting.audio_path.is_some(),
         }
     }
 }
@@ -160,13 +248,15 @@ struct Shared {
     going: Mutex<Option<Going>>,
     /// Told when a piece is waiting, written, or a track has ended.
     changed: Condvar,
+    /// A test killed this daemon: nothing more is done, as after a `kill -9`.
+    dead: AtomicBool,
 }
 
 struct Going {
     id: i64,
     status: Status,
-    paused_at: Option<i64>,
-    stopped_at: Option<i64>,
+    /// What `meeting.json` says.
+    about: About,
     folder: PathBuf,
     /// The tracks record while it is true; each pause has its own.
     run: Arc<AtomicBool>,
@@ -176,14 +266,48 @@ struct Going {
     waiting: VecDeque<Waiting>,
     /// The samples of the piece each track holds open.
     open: [u64; 2],
+    /// The holes already told: a sleep is one hole for both tracks.
+    holes: Vec<(i64, i64)>,
+    /// The folder the whole sound is kept in, when it is.
+    kept: Option<PathBuf>,
+}
+
+/// `meeting.json`: what the store does not say and a daemon started again needs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct About {
+    meeting: i64,
+    started_at: i64,
+    room: bool,
+    /// The start of the machine it was recorded on.
+    #[serde(default)]
+    boot: String,
+    /// When the pause going on began.
+    #[serde(default)]
+    paused_at: Option<i64>,
+    /// When it was stopped, or when its last sound was, for one that is cut.
+    #[serde(default)]
+    stopped_at: Option<i64>,
+    /// It ends `cut`, not `done`.
+    #[serde(default)]
+    cut: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Waiting {
     track: Track,
     start: i64,
-    samples: usize,
-    path: PathBuf,
+    end: i64,
+    what: What,
+}
+
+#[derive(Debug, Clone)]
+enum What {
+    /// A piece on the disk, to decode.
+    Piece { path: PathBuf, samples: usize },
+    /// The track heard nothing: a turn `missed`, of no voice.
+    Hole,
+    /// A piece that could not be kept: a turn `missed`, of its voice.
+    Lost,
 }
 
 #[derive(Deserialize)]
@@ -209,6 +333,7 @@ impl Meetings {
                 dictation,
                 going: Mutex::new(None),
                 changed: Condvar::new(),
+                dead: AtomicBool::new(false),
             }),
         }
     }
@@ -240,13 +365,13 @@ impl Meetings {
         let shared = &self.shared;
         let mut going = shared.going.lock().unwrap();
         if let Some(going) = &*going {
-            return Err(format!("meeting {} is going on", going.id));
+            return Err(going_on(going.id, going.status));
         }
         shared.ports.transcriber.check()?;
         let mut store = shared.store()?;
-        // A meeting a crash left open is #75's to take up; another one is not started over it.
+        // One a crash left open is being taken up (`recover`): another one is not started over it.
         if let Some(left) = store.going().map_err(|e| e.to_string())? {
-            return Err(format!("meeting {} is going on", left.id));
+            return Err(going_on(left.id, left.status));
         }
         // Both tracks before the meeting is made: a track that cannot be heard makes none.
         let mic = shared
@@ -259,16 +384,42 @@ impl Meetings {
             .computer
             .open()
             .map_err(|e| format!("the sound of the computer could not be recorded: {e}"))?;
-        let now = (shared.ports.clock)();
+        let clock = &shared.ports.clock;
+        let (now, since_boot) = (clock.now(), clock.since_boot());
         let id = store
             .start_meeting(title.trim(), now)
             .map_err(|e| e.to_string())?;
+        let about = About {
+            meeting: id,
+            started_at: now,
+            room,
+            boot: clock.boot(),
+            paused_at: None,
+            stopped_at: None,
+            cut: false,
+        };
         let folder = shared.places.sound.join(id.to_string());
-        if let Err(e) = make_folder(&folder, id, now, room) {
+        let kept = shared
+            .places
+            .kept_audio
+            .as_ref()
+            .map(|kept| kept.join(id.to_string()));
+        let made = make_folder(&folder, &about).and_then(|()| match &kept {
+            Some(kept) => private_folder(kept).and_then(|()| {
+                store
+                    .set_audio_path(id, kept)
+                    .map_err(|e| io::Error::other(e.to_string()))
+            }),
+            None => Ok(()),
+        });
+        if let Err(e) = made {
             // Nothing was recorded: no meeting was made.
             let _ = store.end_meeting(id, now, Ending::Done);
             let _ = store.delete_meeting(id);
             let _ = std::fs::remove_dir_all(&folder);
+            if let Some(kept) = &kept {
+                let _ = std::fs::remove_dir_all(kept);
+            }
             return Err(format!(
                 "the sound of the meeting cannot be kept in {}: {e}",
                 folder.display()
@@ -278,19 +429,21 @@ impl Meetings {
         *going = Some(Going {
             id,
             status: Status::Recording,
-            paused_at: None,
-            stopped_at: None,
-            folder: folder.clone(),
+            about,
+            folder,
             run: Arc::clone(&run),
             recording: 2,
             waiting: VecDeque::new(),
             open: [0, 0],
+            holes: Vec::new(),
+            kept,
         });
         drop(going);
-        self.record(Track::Mic, mic, &run, now, &folder);
-        self.record(Track::Computer, computer, &run, now, &folder);
+        self.record(Track::Mic, Some(mic), &run, (now, since_boot));
+        self.record(Track::Computer, Some(computer), &run, (now, since_boot));
+        self.beat(id);
         let this = self.clone();
-        thread::spawn(move || this.decode(id, room, folder));
+        thread::spawn(move || this.decode(id));
         self.report(id)
     }
 
@@ -306,7 +459,9 @@ impl Meetings {
                         .map_err(|e| e.to_string())?;
                     going.run.store(false, Ordering::SeqCst);
                     going.status = Status::Paused;
-                    going.paused_at = Some((self.shared.ports.clock)());
+                    // On the disk: a pause has no sound to date it after a crash.
+                    going.about.paused_at = Some(self.shared.ports.clock.now());
+                    going.save();
                 }
                 Status::Paused => {}
                 _ => return Err(format!("meeting {} is finishing", going.id)),
@@ -339,20 +494,20 @@ impl Meetings {
             .computer
             .open()
             .map_err(|e| format!("the sound of the computer could not be recorded: {e}"))?;
-        let now = (shared.ports.clock)();
+        let (now, since_boot) = (shared.ports.clock.now(), shared.ports.clock.since_boot());
         let mut store = shared.store()?;
         write_pause(&mut store, going, now)?;
         store
             .set_status(id, Status::Recording)
             .map_err(|e| e.to_string())?;
+        going.save();
         let run = Arc::new(AtomicBool::new(true));
         going.run = Arc::clone(&run);
         going.status = Status::Recording;
         going.recording += 2;
-        let folder = going.folder.clone();
         drop(guard);
-        self.record(Track::Mic, mic, &run, now, &folder);
-        self.record(Track::Computer, computer, &run, now, &folder);
+        self.record(Track::Mic, Some(mic), &run, (now, since_boot));
+        self.record(Track::Computer, Some(computer), &run, (now, since_boot));
         self.report(id)
     }
 
@@ -360,7 +515,7 @@ impl Meetings {
         let id = {
             let mut going = self.shared.going.lock().unwrap();
             let going = going.as_mut().ok_or(NO_MEETING)?;
-            let now = (self.shared.ports.clock)();
+            let now = self.shared.ports.clock.now();
             match going.status {
                 Status::Recording | Status::Paused => {
                     let mut store = self.shared.store()?;
@@ -370,7 +525,8 @@ impl Meetings {
                         .map_err(|e| e.to_string())?;
                     going.run.store(false, Ordering::SeqCst);
                     going.status = Status::Finishing;
-                    going.stopped_at = Some(now);
+                    going.about.stopped_at = Some(now);
+                    going.save();
                     self.shared.changed.notify_all();
                 }
                 _ => {}
@@ -384,6 +540,130 @@ impl Meetings {
     pub fn status(&self) -> Result<Option<Report>, String> {
         let id = self.shared.going.lock().unwrap().as_ref().map(|g| g.id);
         id.map(|id| self.report(id)).transpose()
+    }
+
+    /// Takes up, on a thread of its own, the meeting a daemon that died left going: the same
+    /// meeting in the state it was in, or, after a restart of the machine or too long a gap,
+    /// what it recorded written and the meeting cut.
+    pub fn recover(&self) {
+        let this = self.clone();
+        thread::spawn(move || {
+            if let Err(e) = this.take_up() {
+                eprintln!("vocaline: the meeting left going cannot be taken up: {e}");
+            }
+        });
+    }
+
+    fn take_up(&self) -> Result<(), String> {
+        let shared = &self.shared;
+        let clock = &shared.ports.clock;
+        let mut guard = shared.going.lock().unwrap();
+        if guard.is_some() {
+            return Ok(());
+        }
+        let mut store = shared.store()?;
+        let Some(left) = store.going().map_err(|e| e.to_string())? else {
+            return Ok(());
+        };
+        let id = left.id;
+        let folder = shared.places.sound.join(id.to_string());
+        let about = std::fs::read(folder.join("meeting.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<About>(&bytes).ok());
+        let room = about.as_ref().is_some_and(|a| a.room);
+        let voices = voices(&mut store, id, room);
+        let pieces = left_on_disk(&folder, &store, id, &voices);
+        let alive = std::fs::read_to_string(folder.join("alive"))
+            .ok()
+            .and_then(|text| text.trim().parse::<i64>().ok());
+        let heard = pieces.iter().map(|p| p.end).chain(alive).max();
+        let (now, since_boot) = (clock.now(), clock.since_boot());
+        let mut about = about.unwrap_or(About {
+            meeting: id,
+            started_at: left.started_at,
+            room,
+            boot: String::new(),
+            paused_at: None,
+            stopped_at: None,
+            cut: false,
+        });
+        // The last sound: a pause or a stop has none after it.
+        let last_sound = match left.status {
+            Status::Paused => about.paused_at,
+            Status::Finishing => about.stopped_at,
+            _ => None,
+        }
+        .or(heard)
+        .unwrap_or(left.started_at)
+        .max(left.started_at);
+        let last_sign = heard.unwrap_or(last_sound).max(last_sound);
+        let same_boot = !about.boot.is_empty() && about.boot == clock.boot();
+        let take_up = same_boot && now - last_sign <= TAKE_UP_MS && !about.cut;
+        let mut status = left.status;
+        if !take_up && !about.cut {
+            eprintln!("vocaline: meeting {id} was cut; what it recorded is written");
+            store
+                .set_status(id, Status::Finishing)
+                .map_err(|e| e.to_string())?;
+            status = Status::Finishing;
+            about.stopped_at = Some(last_sound);
+            about.cut = true;
+        }
+        let recording = status == Status::Recording;
+        if recording && now > last_sound {
+            eprintln!("vocaline: meeting {id} is taken up");
+            store
+                .add_turn(
+                    id,
+                    &NewTurn {
+                        kind: Kind::Missed,
+                        started_at: last_sound,
+                        ended_at: now,
+                        voice: None,
+                        text: String::new(),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let run = Arc::new(AtomicBool::new(recording));
+        let going = Going {
+            id,
+            status,
+            about,
+            folder,
+            run: Arc::clone(&run),
+            recording: if recording { 2 } else { 0 },
+            waiting: pieces.into(),
+            open: [0, 0],
+            holes: Vec::new(),
+            kept: left.audio_path,
+        };
+        if going.folder.exists() {
+            going.save();
+        }
+        *guard = Some(going);
+        drop(guard);
+        if recording {
+            // Opened as soon as they can be: a device may not be back yet.
+            self.record(Track::Mic, None, &run, (now, since_boot));
+            self.record(Track::Computer, None, &run, (now, since_boot));
+        }
+        self.beat(id);
+        let this = self.clone();
+        thread::spawn(move || this.decode(id));
+        Ok(())
+    }
+
+    /// The daemon dies: its threads stop where they are, and leave the disk and the store as
+    /// they are.
+    #[cfg(test)]
+    pub fn kill(&self) {
+        self.shared.dead.store(true, Ordering::SeqCst);
+        self.shared.changed.notify_all();
+    }
+
+    fn dead(&self) -> bool {
+        self.shared.dead.load(Ordering::SeqCst)
     }
 
     fn report(&self, id: i64) -> Result<Report, String> {
@@ -400,35 +680,102 @@ impl Meetings {
             .as_ref()
             .filter(|g| g.id == id)
             .map_or(0, |g| {
-                g.waiting.iter().map(|w| w.samples as u64).sum::<u64>() + g.open.iter().sum::<u64>()
+                g.waiting
+                    .iter()
+                    .map(|w| match w.what {
+                        What::Piece { samples, .. } => samples as u64,
+                        _ => 0,
+                    })
+                    .sum::<u64>()
+                    + g.open.iter().sum::<u64>()
             });
         Ok(Report::of(&meeting, behind))
     }
 
-    /// Records a track on its own thread, until its `run` is false or its capture ends.
+    /// Records a track on its own thread, until its `run` is false. `origin` is the time, on
+    /// both clocks, its first sample is heard at; with no capture, it is opened there.
     fn record(
         &self,
         track: Track,
-        capture: Box<dyn Capture>,
+        capture: Option<Box<dyn Capture>>,
         run: &Arc<AtomicBool>,
-        origin: i64,
-        folder: &Path,
+        origin: (i64, i64),
     ) {
+        let (folder, kept) = {
+            let going = self.shared.going.lock().unwrap();
+            let going = going.as_ref().expect("a meeting going on");
+            (
+                going.folder.join(track.name()),
+                going
+                    .kept
+                    .as_ref()
+                    .map(|kept| kept.join(format!("{}.wav", track.name()))),
+            )
+        };
+        let microphone = match track {
+            Track::Mic => Arc::clone(&self.shared.ports.mic),
+            Track::Computer => Arc::clone(&self.shared.ports.computer),
+        };
         let recorder = Recorder {
             meetings: self.clone(),
             track,
+            microphone,
             run: Arc::clone(run),
-            origin,
-            folder: folder.join(track.name()),
+            folder,
+            segment: Segment::new(origin.0, origin.1),
             mirror: None,
+            kept: kept.and_then(|path| match open_kept(&path) {
+                Ok(file) => Some(file),
+                Err(e) => {
+                    eprintln!(
+                        "vocaline: the sound cannot be kept in {}: {e}",
+                        path.display()
+                    );
+                    None
+                }
+            }),
         };
         thread::spawn(move || recorder.run(capture));
     }
 
+    /// Says on the disk, every second, that the meeting is alive: a daemon started again
+    /// knows from it how long the meeting was not heard.
+    fn beat(&self, id: i64) {
+        let this = self.clone();
+        thread::spawn(move || {
+            loop {
+                let folder = {
+                    let going = this.shared.going.lock().unwrap();
+                    match going.as_ref().filter(|g| g.id == id) {
+                        Some(going) if !this.dead() => going.folder.clone(),
+                        _ => return,
+                    }
+                };
+                let now = this.shared.ports.clock.now();
+                // Not synced: a power cut loses a second of it at most.
+                let part = folder.join("alive.part");
+                if std::fs::write(&part, now.to_string()).is_ok() {
+                    let _ = std::fs::rename(&part, folder.join("alive"));
+                }
+                thread::sleep(ALIVE);
+            }
+        });
+    }
+
     /// Decodes the pieces of the meeting as they come, then ends it once it is stopped and all
     /// written.
-    fn decode(&self, id: i64, room: bool, folder: PathBuf) {
+    fn decode(&self, id: i64) {
         let shared = &self.shared;
+        let Some((room, folder)) = shared
+            .going
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|g| g.id == id)
+            .map(|g| (g.about.room, g.folder.clone()))
+        else {
+            return;
+        };
         let mut store = loop {
             match shared.store() {
                 Ok(store) => break store,
@@ -438,78 +785,154 @@ impl Meetings {
                 }
             }
         };
-        let voices = [if room { None } else { Some(0) }, Some(1)]
-            .map(|number| number.and_then(|number| store.voice(id, number).ok()));
+        let voices = voices(&mut store, id, room);
         // As in a dictation: an edit is read from the next meeting on.
         let (vocabulary, _) = Vocabulary::load(&shared.places.vocabulary);
-        let mut server: Option<Box<dyn Server>> = None;
+        let mut engine = Loaded::new(Arc::clone(&shared.ports.transcriber));
+        // How the piece in front went so far.
+        let mut failed = 0;
+        let mut emptied = false;
         while let Some(piece) = self.next_piece(id) {
             // A dictation goes first.
-            while *shared.dictation.lock().unwrap() != State::Idle {
+            while *shared.dictation.lock().unwrap() != State::Idle && !self.dead() {
                 thread::sleep(DICTATION_WAIT);
             }
-            let pcm = match read_pcm(&piece.path) {
-                Ok(pcm) => pcm,
-                Err(e) => {
-                    eprintln!(
-                        "vocaline: a piece of meeting {id} cannot be read, it is skipped: {e}"
-                    );
-                    self.written(id);
-                    continue;
-                }
+            if self.dead() {
+                return;
+            }
+            let voice = voices[piece.track.index()];
+            let missed = |voice| NewTurn {
+                kind: Kind::Missed,
+                started_at: piece.start,
+                ended_at: piece.end,
+                voice,
+                text: String::new(),
             };
-            let engine = match &mut server {
-                Some(engine) => engine,
-                None => match shared.ports.transcriber.start() {
-                    Ok(engine) => server.insert(engine),
+            let turn = match &piece.what {
+                What::Hole => missed(None),
+                What::Lost => missed(voice),
+                What::Piece { path, .. } => match read_pcm(path) {
                     Err(e) => {
-                        eprintln!("vocaline: the engine of meeting {id} could not start: {e}");
-                        thread::sleep(RETRY);
-                        continue;
+                        eprintln!("vocaline: a piece of meeting {id} cannot be read: {e}");
+                        missed(voice)
+                    }
+                    Ok(pcm) => {
+                        let fresh = engine.server.is_none() || engine.answered == 0;
+                        let server = match engine.server() {
+                            Ok(server) => server,
+                            Err(e) => {
+                                eprintln!(
+                                    "vocaline: the engine of meeting {id} could not start: {e}"
+                                );
+                                thread::sleep(RETRY);
+                                continue;
+                            }
+                        };
+                        let answer = server.transcribe(&pcm);
+                        if self.dead() {
+                            return;
+                        }
+                        engine.answered += 1;
+                        match answer {
+                            Err(e) => {
+                                engine.server = None;
+                                failed += 1;
+                                if failed < 2 {
+                                    eprintln!(
+                                        "vocaline: the engine of meeting {id} failed, the piece \
+                                         is tried on a fresh one: {e}"
+                                    );
+                                    continue;
+                                }
+                                eprintln!(
+                                    "vocaline: the engine of meeting {id} failed twice on a \
+                                     piece, it is missed: {e}"
+                                );
+                                missed(voice)
+                            }
+                            Ok(text) => {
+                                let since_boot = shared.ports.clock.since_boot();
+                                if count_words(&text) == 0 && pcm.len() >= LONG_PIECE {
+                                    if !fresh && since_boot >= engine.believe_empty_until {
+                                        // The engine may have gone wrong, not the piece.
+                                        eprintln!(
+                                            "vocaline: a long piece of meeting {id} came back \
+                                             with no word, it is tried on a fresh engine"
+                                        );
+                                        engine.server = None;
+                                        emptied = true;
+                                        continue;
+                                    }
+                                    if fresh && emptied {
+                                        engine.believe_empty_until = since_boot + BELIEVE_EMPTY_MS;
+                                    }
+                                }
+                                NewTurn {
+                                    kind: Kind::Speech,
+                                    started_at: piece.start,
+                                    ended_at: piece.end,
+                                    voice,
+                                    text: shared.fillers.drop(&vocabulary.correct(&text)),
+                                }
+                            }
+                        }
                     }
                 },
             };
-            let text = match engine.transcribe(&pcm) {
-                Ok(text) => text,
-                Err(e) => {
-                    eprintln!(
-                        "vocaline: the engine of meeting {id} failed, it is started again: {e}"
-                    );
-                    server = None;
-                    thread::sleep(RETRY);
-                    continue;
-                }
-            };
-            let text = shared.fillers.drop(&vocabulary.correct(&text));
-            let turn = NewTurn {
-                kind: Kind::Speech,
-                started_at: piece.start,
-                ended_at: piece.start + ms(piece.samples as u64),
-                voice: voices[piece.track.index()],
-                text,
-            };
+            if self.dead() {
+                return;
+            }
             if let Err(e) = store.add_turn(id, &turn) {
                 eprintln!("vocaline: a turn of meeting {id} could not be written: {e}");
                 thread::sleep(RETRY);
                 continue;
             }
-            if let Err(e) = std::fs::remove_file(&piece.path) {
+            if let What::Piece { path, .. } = &piece.what
+                && let Err(e) = std::fs::remove_file(path)
+            {
                 eprintln!("vocaline: a piece of meeting {id} could not be erased: {e}");
             }
+            failed = 0;
+            emptied = false;
             self.written(id);
         }
+        if self.dead() {
+            return;
+        }
         // Unloaded before the meeting is said to be over.
-        drop(server);
+        drop(engine);
         let mut going = shared.going.lock().unwrap();
-        let stopped_at = going
+        let (stopped_at, how, kept) = going
             .as_ref()
-            .and_then(|g| g.stopped_at)
-            .unwrap_or_else(|| (shared.ports.clock)());
-        if let Err(e) = store.end_meeting(id, stopped_at, Ending::Done) {
+            .map(|g| {
+                (
+                    g.about.stopped_at,
+                    if g.about.cut {
+                        Ending::Cut
+                    } else {
+                        Ending::Done
+                    },
+                    g.kept.clone(),
+                )
+            })
+            .unwrap_or((None, Ending::Done, None));
+        let stopped_at = stopped_at.unwrap_or_else(|| shared.ports.clock.now());
+        if let Some(kept) = kept {
+            for track in Track::BOTH {
+                let path = kept.join(format!("{}.wav", track.name()));
+                if let Err(e) = close_kept(&path) {
+                    eprintln!("vocaline: the sound kept in {}: {e}", path.display());
+                }
+            }
+        }
+        if let Err(e) = store.end_meeting(id, stopped_at, how) {
             eprintln!("vocaline: meeting {id} could not be ended: {e}");
         }
-        if let Err(e) = std::fs::remove_dir_all(&folder) {
-            eprintln!("vocaline: the sound folder of meeting {id} could not be removed: {e}");
+        match std::fs::remove_dir_all(&folder) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                eprintln!("vocaline: the sound folder of meeting {id} could not be removed: {e}");
+            }
+            _ => {}
         }
         *going = None;
         shared.changed.notify_all();
@@ -519,6 +942,9 @@ impl Meetings {
     fn next_piece(&self, id: i64) -> Option<Waiting> {
         let mut going = self.shared.going.lock().unwrap();
         loop {
+            if self.dead() {
+                return None;
+            }
             let g = going.as_ref().filter(|g| g.id == id)?;
             if let Some(piece) = g.waiting.front() {
                 return Some(piece.clone());
@@ -541,15 +967,120 @@ impl Meetings {
 
 const NO_MEETING: &str = "no meeting is going on";
 
+fn going_on(id: i64, status: Status) -> String {
+    if status == Status::Finishing {
+        format!("meeting {id} is finishing: a new one can start once what it recorded is written")
+    } else {
+        format!("meeting {id} is going on")
+    }
+}
+
 impl Shared {
     fn store(&self) -> Result<Store, String> {
         Store::open(&self.places.store).map_err(|e| e.to_string())
     }
 }
 
+impl Going {
+    /// Puts `about` on the disk, whole or not at all.
+    fn save(&self) {
+        let json = serde_json::to_vec(&self.about).expect("about serialises");
+        if let Err(e) = write_synced(&self.folder.join("meeting.json"), &json) {
+            eprintln!(
+                "vocaline: meeting {} cannot be put on the disk: {e}",
+                self.id
+            );
+        }
+    }
+}
+
+/// The engine of a meeting, started when a piece needs it.
+struct Loaded {
+    transcriber: Arc<dyn Transcriber>,
+    server: Option<Box<dyn Server>>,
+    /// The pieces the server running now has answered.
+    answered: usize,
+    /// Until then (`since_boot`), an empty answer is not the engine's fault.
+    believe_empty_until: i64,
+}
+
+impl Loaded {
+    fn new(transcriber: Arc<dyn Transcriber>) -> Loaded {
+        Loaded {
+            transcriber,
+            server: None,
+            answered: 0,
+            believe_empty_until: 0,
+        }
+    }
+
+    fn server(&mut self) -> io::Result<&mut Box<dyn Server>> {
+        if self.server.is_none() {
+            self.answered = 0;
+            self.server = Some(self.transcriber.start()?);
+        }
+        Ok(self.server.as_mut().expect("started above"))
+    }
+}
+
+/// The `id` of the voice of each track; none for the microphone of a room.
+fn voices(store: &mut Store, id: i64, room: bool) -> [Option<i64>; 2] {
+    [if room { None } else { Some(0) }, Some(1)]
+        .map(|number| number.and_then(|number| store.voice(id, number).ok()))
+}
+
+/// The pieces a daemon that died left on the disk and not written, in the order they began. The
+/// written ones are erased.
+fn left_on_disk(folder: &Path, store: &Store, id: i64, voices: &[Option<i64>; 2]) -> Vec<Waiting> {
+    let mut left = Vec::new();
+    for track in Track::BOTH {
+        let Ok(entries) = std::fs::read_dir(folder.join(track.name())) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        // A `.pcm` before the `.open` of the same name, which it wins over.
+        paths.sort_by_key(|path| path.extension() != Some("pcm".as_ref()));
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
+            let start = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<i64>().ok());
+            let piece = matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("pcm" | "open")
+            );
+            let Some(start) = start.filter(|_| piece) else {
+                // A `.part` a crash left: its `.open` is still there.
+                if path.extension() == Some("part".as_ref()) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            };
+            // Half a sample at the end of an `.open` is not a sample.
+            let samples = std::fs::metadata(&path).map_or(0, |m| m.len() as usize / 2);
+            let written = store
+                .has_turn(id, voices[track.index()], start)
+                .unwrap_or(false);
+            if !seen.insert(start) || samples == 0 || written {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            left.push(Waiting {
+                track,
+                start,
+                end: start + ms(samples as u64),
+                what: What::Piece { path, samples },
+            });
+        }
+    }
+    left.sort_by_key(|piece| piece.start);
+    left
+}
+
 /// The pause that ends now, as its turn.
 fn write_pause(store: &mut Store, going: &mut Going, now: i64) -> Result<(), String> {
-    let Some(paused_at) = going.paused_at.take() else {
+    let Some(paused_at) = going.about.paused_at.take() else {
         return Ok(());
     };
     store
@@ -575,12 +1106,12 @@ fn private_folder(folder: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(folder)
 }
 
-fn make_folder(folder: &Path, id: i64, started_at: i64, room: bool) -> io::Result<()> {
+fn make_folder(folder: &Path, about: &About) -> io::Result<()> {
     for track in Track::BOTH {
         private_folder(&folder.join(track.name()))?;
     }
-    let about = serde_json::json!({ "meeting": id, "started_at": started_at, "room": room });
-    write_synced(&folder.join("meeting.json"), about.to_string().as_bytes())
+    let json = serde_json::to_vec(about).expect("about serialises");
+    write_synced(&folder.join("meeting.json"), &json)
 }
 
 /// Writes a file whole under a temporary name, then renames it: it is there whole or not at all.
@@ -616,55 +1147,249 @@ fn read_pcm(path: &Path) -> io::Result<Vec<i16>> {
         .collect())
 }
 
+// The sound kept: a WAV file of G.711 µ-law, 8 bits a sample, which any player plays, half the
+// size of the samples and written as they come with no library.
+
+/// The length of the header `open_kept` writes.
+const KEPT_HEADER: u64 = 58;
+
+/// The file a track's whole sound is appended to, made with its header if it is new.
+fn open_kept(path: &Path) -> io::Result<File> {
+    let mut file = File::options()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)?;
+    if file.metadata()?.len() == 0 {
+        let mut header = Vec::with_capacity(KEPT_HEADER as usize);
+        header.extend(b"RIFF");
+        // Not known until the end: as long as it can be, as a recorder streaming does.
+        header.extend(u32::MAX.to_le_bytes());
+        header.extend(b"WAVEfmt ");
+        header.extend(18u32.to_le_bytes());
+        header.extend(7u16.to_le_bytes()); // µ-law
+        header.extend(1u16.to_le_bytes());
+        header.extend(SAMPLE_RATE.to_le_bytes());
+        header.extend(SAMPLE_RATE.to_le_bytes());
+        header.extend(1u16.to_le_bytes());
+        header.extend(8u16.to_le_bytes());
+        header.extend(0u16.to_le_bytes());
+        header.extend(b"fact");
+        header.extend(4u32.to_le_bytes());
+        header.extend(u32::MAX.to_le_bytes());
+        header.extend(b"data");
+        header.extend(u32::MAX.to_le_bytes());
+        file.write_all(&header)?;
+    }
+    Ok(file)
+}
+
+/// Writes the lengths in the header of a kept file, once nothing more is added to it.
+fn close_kept(path: &Path) -> io::Result<()> {
+    let mut file = match File::options().write(true).open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        file => file?,
+    };
+    let length = file.metadata()?.len();
+    let data = u32::try_from(length.saturating_sub(KEPT_HEADER)).unwrap_or(u32::MAX);
+    let whole = u32::try_from(length - 8).unwrap_or(u32::MAX);
+    for (at, value) in [(4, whole), (46, data), (54, data)] {
+        file.seek(SeekFrom::Start(at))?;
+        file.write_all(&value.to_le_bytes())?;
+    }
+    file.sync_all()
+}
+
+/// A sample in G.711 µ-law.
+fn mulaw(sample: i16) -> u8 {
+    const BIAS: i32 = 0x84;
+    const CLIP: i32 = 32_635;
+    let x = i32::from(sample);
+    let sign = if x < 0 { 0x80 } else { 0 };
+    let x = x.abs().min(CLIP) + BIAS;
+    let exponent = (31 - x.leading_zeros() as i32) - 7;
+    let mantissa = (x >> (exponent + 3)) & 0x0f;
+    !((sign | (exponent << 4) | mantissa) as u8)
+}
+
 /// One track of the meeting, on its own thread.
 struct Recorder {
     meetings: Meetings,
     track: Track,
+    microphone: Arc<dyn Microphone>,
     run: Arc<AtomicBool>,
-    /// The wall-clock time of its first sample.
-    origin: i64,
     folder: PathBuf,
-    /// The `.open` file of the piece being recorded: its first sample, and the samples written.
-    mirror: Option<(u64, File, usize)>,
+    segment: Segment,
+    /// The `.open` file of the piece being recorded: the time of its first sample, and the
+    /// samples written.
+    mirror: Option<(i64, File, usize)>,
+    /// The file the whole sound of the track is kept in, when it is.
+    kept: Option<File>,
+}
+
+/// A stretch of a track heard with no hole in it: its samples are dated by their count from its
+/// start. A hole begins a new one.
+struct Segment {
+    cutter: Cutter,
+    /// The time of its first sample.
+    wall: i64,
+    /// The same time on the clock that counts a sleep and is never set back.
+    since_boot: i64,
+    /// Its samples heard.
+    heard: u64,
+    /// The samples heard when its cutter began.
+    cut_at: u64,
+    /// The least the samples were ever late on the clock: a machine where they come faster
+    /// than the clock (a test, a fast device) is not taken for one with holes.
+    least_late: i64,
+}
+
+impl Segment {
+    fn new(wall: i64, since_boot: i64) -> Segment {
+        Segment {
+            cutter: Cutter::default(),
+            wall,
+            since_boot,
+            heard: 0,
+            cut_at: 0,
+            least_late: 0,
+        }
+    }
+
+    /// The time of the sample `at`, counted from the start of the cutter.
+    fn time(&self, at: u64) -> i64 {
+        self.wall + ms(self.cut_at + at)
+    }
 }
 
 impl Recorder {
-    fn run(mut self, mut capture: Box<dyn Capture>) {
-        let mut cutter = Cutter::default();
+    fn run(mut self, mut capture: Option<Box<dyn Capture>>) {
         // 100 ms, as a dictation reads it.
         let mut buf = vec![0; SAMPLE_RATE as usize / 10];
-        loop {
-            let n = match capture.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    eprintln!("vocaline: the {} track stopped: {e}", self.track.name());
-                    break;
+        // A failure is told once, until the track is heard again.
+        let mut told = false;
+        let name = self.track.name();
+        let tell = |told: &mut bool, what: String| {
+            if !std::mem::replace(told, true) {
+                eprintln!("vocaline: the {name} track {what}");
+            }
+        };
+        while self.run.load(Ordering::SeqCst) {
+            if self.meetings.dead() {
+                return;
+            }
+            let Some(open) = capture.as_mut() else {
+                match self.microphone.open() {
+                    Ok(open) => capture = Some(open),
+                    Err(e) => {
+                        tell(
+                            &mut told,
+                            format!("cannot be opened, it is tried again: {e}"),
+                        );
+                        thread::sleep(REOPEN);
+                    }
                 }
+                continue;
+            };
+            let n = match open.read_timeout(&mut buf, STALL) {
+                Ok(0) => {
+                    tell(&mut told, "ended, it is opened again".into());
+                    None
+                }
+                Ok(n) => Some(n),
+                Err(e) => {
+                    tell(&mut told, format!("stopped, it is opened again: {e}"));
+                    None
+                }
+            };
+            if self.meetings.dead() {
+                return;
+            }
+            let Some(n) = n else {
+                // A new device may be another default one: what was open is closed here.
+                capture = None;
+                self.flush();
+                continue;
             };
             // Heard after the pause or the stop: dropped.
             if !self.run.load(Ordering::SeqCst) {
                 break;
             }
-            let chunk = &mut buf[..n];
-            if self.track == Track::Mic && self.dictating() {
-                chunk.fill(0);
-            }
-            for piece in cutter.push(chunk) {
-                self.keep(piece);
-            }
-            self.mirror(&cutter);
+            told = false;
+            let since_boot = self.meetings.shared.ports.clock.since_boot();
+            self.hear(&mut buf[..n], since_boot);
         }
         drop(capture);
-        if let Some(piece) = cutter.finish() {
-            self.keep(piece);
-        }
-        self.drop_mirror();
+        self.flush();
         let shared = &self.meetings.shared;
         let mut going = shared.going.lock().unwrap();
         if let Some(g) = going.as_mut() {
             g.recording -= 1;
+        }
+        shared.changed.notify_all();
+    }
+
+    fn hear(&mut self, chunk: &mut [i16], since_boot: i64) {
+        let n = chunk.len() as u64;
+        let segment = &mut self.segment;
+        let late = since_boot - segment.since_boot - ms(segment.heard + n);
+        let hole = late - segment.least_late;
+        if hole > HOLE_MS {
+            // What was heard before ends where its samples say; what comes now begins after the
+            // hole, as long as the clock says it was.
+            let end = segment.wall + ms(segment.heard);
+            self.flush();
+            self.segment = Segment::new(end + hole, since_boot - ms(n));
+            self.hole(end, end + hole);
+        } else {
+            segment.least_late = segment.least_late.min(late);
+        }
+        if self.track == Track::Mic && self.dictating() {
+            chunk.fill(0);
+        }
+        if let Some(kept) = &mut self.kept {
+            let bytes: Vec<u8> = chunk.iter().map(|&s| mulaw(s)).collect();
+            if let Err(e) = kept.write_all(&bytes) {
+                eprintln!("vocaline: the sound of the meeting cannot be kept any more: {e}");
+                self.kept = None;
+            }
+        }
+        let pieces = self.segment.cutter.push(chunk);
+        self.segment.heard += n;
+        for piece in pieces {
+            self.keep(piece);
+        }
+        self.mirror();
+    }
+
+    /// Closes the piece open, if any, and begins a new cutter.
+    fn flush(&mut self) {
+        let cutter = std::mem::take(&mut self.segment.cutter);
+        if let Some(piece) = cutter.finish() {
+            self.keep(piece);
+        }
+        self.segment.cut_at = self.segment.heard;
+        self.drop_mirror();
+        if let Some(g) = self.meetings.shared.going.lock().unwrap().as_mut() {
             g.open[self.track.index()] = 0;
+        }
+    }
+
+    /// Nothing was heard from `start` to `end`: one turn `missed`, whichever track tells it
+    /// first.
+    fn hole(&self, start: i64, end: i64) {
+        let shared = &self.meetings.shared;
+        let mut going = shared.going.lock().unwrap();
+        if let Some(g) = going.as_mut()
+            && !g.holes.iter().any(|&(s, e)| s < end && start < e)
+        {
+            g.holes.push((start, end));
+            g.waiting.push_back(Waiting {
+                track: self.track,
+                start,
+                end,
+                what: What::Hole,
+            });
         }
         shared.changed.notify_all();
     }
@@ -677,25 +1402,34 @@ impl Recorder {
         )
     }
 
-    fn path(&self, start: u64, extension: &str) -> PathBuf {
-        self.folder
-            .join(format!("{}.{extension}", self.origin + ms(start)))
+    fn path(&self, start: i64, extension: &str) -> PathBuf {
+        self.folder.join(format!("{start}.{extension}"))
     }
 
-    /// Puts a closed piece on the disk, and in the queue.
+    /// Puts a closed piece on the disk, and in the queue; one that cannot be is a turn
+    /// `missed`.
     fn keep(&mut self, piece: cut::Piece) {
-        let path = self.path(piece.start, "pcm");
-        if let Err(e) = write_synced(&path, &pcm_bytes(&piece.samples)) {
-            eprintln!(
-                "vocaline: a piece of the meeting could not be kept, it is lost: {}: {e}",
-                path.display()
-            );
-            return;
-        }
+        let start = self.segment.time(piece.start);
+        let end = start + ms(piece.samples.len() as u64);
+        let path = self.path(start, "pcm");
+        let what = match write_synced(&path, &pcm_bytes(&piece.samples)) {
+            Ok(()) => What::Piece {
+                path,
+                samples: piece.samples.len(),
+            },
+            Err(e) => {
+                eprintln!(
+                    "vocaline: a piece of the meeting could not be kept, it is missed: {}: {e}",
+                    path.display()
+                );
+                let _ = std::fs::remove_file(path.with_extension("part"));
+                What::Lost
+            }
+        };
         if self
             .mirror
             .as_ref()
-            .is_some_and(|(start, ..)| *start == piece.start)
+            .is_some_and(|(open, ..)| *open == start)
         {
             self.drop_mirror();
         }
@@ -704,25 +1438,29 @@ impl Recorder {
         if let Some(g) = going.as_mut() {
             g.waiting.push_back(Waiting {
                 track: self.track,
-                start: self.origin + ms(piece.start),
-                samples: piece.samples.len(),
-                path,
+                start,
+                end,
+                what,
             });
         }
         shared.changed.notify_all();
     }
 
     /// Keeps the `.open` file in step with the open piece.
-    fn mirror(&mut self, cutter: &Cutter) {
-        let open = cutter.open();
+    fn mirror(&mut self) {
+        let open = self
+            .segment
+            .cutter
+            .open()
+            .map(|(start, samples)| (self.segment.time(start), samples.len()));
         if self.mirror.as_ref().map(|(start, ..)| *start) != open.map(|(start, _)| start) {
             self.drop_mirror();
         }
-        let held = open.map_or(0, |(_, samples)| samples.len() as u64);
+        let held = open.map_or(0, |(_, samples)| samples as u64);
         if let Some(g) = self.meetings.shared.going.lock().unwrap().as_mut() {
             g.open[self.track.index()] = held;
         }
-        let Some((start, samples)) = open else {
+        let Some((start, _)) = open else {
             return;
         };
         if self.mirror.is_none() {
@@ -736,6 +1474,7 @@ impl Recorder {
             }
         }
         let (_, file, written) = self.mirror.as_mut().expect("opened above");
+        let (_, samples) = self.segment.cutter.open().expect("open above");
         if file.write_all(&pcm_bytes(&samples[*written..])).is_ok() {
             *written = samples.len();
         }

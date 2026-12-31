@@ -313,8 +313,13 @@ fn human(report: &Report, shown: Shown, now: jiff::Timestamp) -> String {
                     local.strftime("%H:%M")
                 )
             });
+            let sound = if report.keeps_sound {
+                "kept"
+            } else {
+                "erased once written"
+            };
             format!(
-                "{name}{since}\n  text     {} s behind\n  sound    erased once written",
+                "{name}{since}\n  text     {} s behind\n  sound    {sound}",
                 report.behind_s
             )
         }

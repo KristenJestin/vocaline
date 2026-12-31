@@ -57,15 +57,19 @@ The answer to the `meeting` commands is one line too, the meeting as `vocaline m
 prints it, or an error:
 
 ```json
-{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6}
+{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false}
 {"meeting":null}
 {"error":"meeting 12 is going on"}
 ```
 
-`status` is `recording`, `paused` or `finishing` (stopped, the rest being written); a meeting
-that is over is no longer the daemon's, it is read from the store. `title` is null when none was
+`status` is `recording`, `paused` or `finishing` (stopped, or cut, the rest being written); a
+meeting that is over is no longer the daemon's, it is read from the store, `done` or `cut` (the
+machine or the service stopped and it could not be taken up). While one is `finishing`, `meeting
+start` answers `{"error":"meeting 12 is finishing: a new one can start once what it recorded is
+written"}`. `title` is null when none was
 given; `last` is the number of the last turn written (0 before the first); `behind_s` the seconds
-of sound heard and not yet written. `meeting start` asks nobody whether the people recorded were
+of sound heard and not yet written; `keeps_sound` whether the whole sound stays on the disk once
+the text is written. `meeting start` asks nobody whether the people recorded were
 told: the command line does, before it sends it. A meeting changes nothing in the event stream.
 
 `vocaline watch` prints the stream to its standard output, so a program can also read it from

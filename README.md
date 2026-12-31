@@ -142,6 +142,7 @@ filler_words = ["euh", "heu", "euhm", "hum", "hmm", "mmh", "uh", "um", "mm"]  # 
 
 [meeting]
 backend = "cpu"                               # where a meeting is decoded (see "Meetings"); the model is the one of [engine]
+keep_audio = false                            # true: the whole sound of each meeting is kept beside its text
 ```
 
 With `pause = true`, only the players Vocaline paused play again, and only if they are still paused.
@@ -369,10 +370,11 @@ its input. With `--room`, several people are around the microphone: none of them
 
 `start`, `stop` and `status` take `--json`, and then print one object, times in
 ISO 8601 with their offset; `last` is the number of the last turn written, `behind_s` the seconds
-of sound heard and not yet written; with no meeting going on, `status` prints `{"meeting":null}`:
+of sound heard and not yet written, `keeps_sound` whether the sound stays (see `keep_audio` below);
+with no meeting going on, `status` prints `{"meeting":null}`:
 
 ```json
-{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6}
+{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false}
 ```
 
 An error is one sentence on the error output and an exit code that is not 0. Only one meeting
@@ -390,9 +392,13 @@ system runs (`vocaline.service`); if it does not run, `start` asks the system to
   of speech, each with the time it was said. The vocabulary and the filler words apply as in a
   dictation.
 - The sound: on the disk first, in `$XDG_DATA_HOME/vocaline/meetings/<number>/`, private to you,
-  in pieces of at most 12 s closed at a pause; each piece is erased as soon as its text is
+  in pieces of at most 11 s closed at a pause; each piece is erased as soon as its text is
   written, and the folder goes with the meeting. Nothing of the sound is left once the meeting
-  is written. `meeting-told` beside them remembers that you answered yes.
+  is written, after a crash too. `meeting-told` beside them remembers that you answered yes.
+- With `[meeting] keep_audio = true`, the whole sound is kept as well, in
+  `$XDG_DATA_HOME/vocaline/meeting-audio/<number>/`: `mic.wav` and `computer.wav`, one per track,
+  as it was heard (the pauses and what was missed left out), in G.711 µ-law at 16 kHz: about
+  58 MB an hour for each, and any player plays them. `meeting delete` removes them with the text.
 - Nothing leaves the machine.
 
 **How it is decoded.** The engine is loaded once for the length of the meeting
@@ -402,6 +408,22 @@ with no grey text. A busy machine falls behind and catches up; `status` says by 
 dictation during a meeting goes first: what you dictate is pasted and is not in the meeting, and
 nothing of the meeting is decoded until the dictation is over. A meeting does not pause the
 media players.
+
+**A meeting is not lost.** Every piece of sound is on the disk before it is decoded, so:
+
+- If the daemon dies (a crash, the service stopped or updated) and starts again within 5 minutes
+  on the same start of the machine, it takes the meeting up as it was (recording, paused or
+  finishing), writes what it had not written yet, and a turn `missed` covers the time nothing was
+  recorded. Later than that, or after the machine went off or the session was closed and opened
+  again later, what was recorded is written and the meeting ends `cut`, at its last sound; a
+  new `start` meanwhile is refused until it is written.
+- A sleep (the lid closed), a microphone or an output that changes or goes away, or a device that
+  stops giving sound: the recording follows the new default device, and what could not be heard
+  is a turn `missed`, at its time; what is said after it keeps its right time.
+- An engine that fails on a piece, or does not answer within 2 minutes, is started again and the
+  piece tried once more; one that still cannot be written is a turn `missed` at its time, and so
+  is a piece that could not be put on a full disk. A long piece that comes back with no word is
+  tried once more on a fresh engine; music or noise does not start it again and again.
 
 `vocaline daemon --audio-file mic.wav --computer-file computer.wav` plays two 16 kHz mono
 recordings instead of the microphone and the sound of the computer: to try a meeting without

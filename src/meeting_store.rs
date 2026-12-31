@@ -411,7 +411,7 @@ impl Store {
         Ok(())
     }
 
-    /// Where the sound of a meeting is kept, when it is.
+    /// The folder where the sound of a meeting is kept, when it is.
     pub fn set_audio_path(&mut self, meeting: i64, path: &Path) -> Result<(), Error> {
         let path = path.to_str().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "the sound's path is not UTF-8")
@@ -483,6 +483,22 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(Some(n))
+    }
+
+    /// Whether the meeting has a turn of this voice (none: no voice) that starts at `started_at`:
+    /// how a daemon started again tells a piece written from one that is not.
+    pub fn has_turn(
+        &self,
+        meeting: i64,
+        voice: Option<i64>,
+        started_at: i64,
+    ) -> Result<bool, Error> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS (SELECT 1 FROM turn
+             WHERE meeting_id = ?1 AND voice_id IS ?2 AND started_at = ?3)",
+            params![meeting, voice, started_at],
+            |row| row.get(0),
+        )?)
     }
 
     /// The meeting that goes on, or that a crash left open: there is at most one.
