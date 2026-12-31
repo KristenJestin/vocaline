@@ -942,9 +942,9 @@ fn name(
 fn delete(ctx: &Ctx, meeting: i64, out: &mut impl Write) -> Result<(), String> {
     let mut store = open(ctx)?.ok_or_else(|| format!("there is no meeting {meeting}"))?;
     let sound = store.delete_meeting(meeting).map_err(text)?;
-    // The store gives the path back and never removes a file: a file already gone is as good.
+    // The store gives the path back and never removes anything: a folder already gone is as good.
     if let Some(sound) = sound {
-        match std::fs::remove_file(&sound) {
+        match std::fs::remove_dir_all(&sound) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {

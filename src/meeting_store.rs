@@ -411,7 +411,7 @@ impl Store {
         Ok(())
     }
 
-    /// Where the sound of a meeting is kept, when it is.
+    /// The folder where the sound of a meeting is kept, when it is.
     pub fn set_audio_path(&mut self, meeting: i64, path: &Path) -> Result<(), Error> {
         let path = path.to_str().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "the sound's path is not UTF-8")

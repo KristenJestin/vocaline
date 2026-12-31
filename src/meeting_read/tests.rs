@@ -1238,8 +1238,10 @@ fn a_meeting_deleted_leaves_nothing_of_it() {
         "zebrafish zebrafish",
     );
     store.name_voice(id, 1, "Quentin").unwrap();
-    let sound = ctx.folder.join("kept.wav");
-    std::fs::write(&sound, b"RIFF").unwrap();
+    let sound = ctx.folder.join("meeting-audio").join("1");
+    std::fs::create_dir_all(&sound).unwrap();
+    std::fs::write(sound.join("mic.wav"), b"RIFF").unwrap();
+    std::fs::write(sound.join("computer.wav"), b"RIFF").unwrap();
     store.set_audio_path(id, &sound).unwrap();
     end(&mut store, id, "2026-12-31T14:10:00", Ending::Done);
     let other = store
@@ -1281,9 +1283,7 @@ fn a_kept_sound_that_is_already_gone_is_not_an_error() {
     let ctx = ctx("delete-gone");
     let mut store = open(&ctx);
     let id = store.start_meeting("", ms("2026-12-31T14:00:00")).unwrap();
-    store
-        .set_audio_path(id, &ctx.folder.join("gone.wav"))
-        .unwrap();
+    store.set_audio_path(id, &ctx.folder.join("gone")).unwrap();
     end(&mut store, id, "2026-12-31T14:10:00", Ending::Done);
     drop(store);
     assert_eq!(shown(|out| delete(&ctx, id, out)), "meeting 1 deleted\n");
@@ -1295,8 +1295,10 @@ fn a_meeting_that_goes_on_cannot_be_deleted() {
     let ctx = ctx("delete-going");
     let mut store = open(&ctx);
     let id = store.start_meeting("", ms("2026-12-31T14:00:00")).unwrap();
-    let sound = ctx.folder.join("kept.wav");
-    std::fs::write(&sound, b"RIFF").unwrap();
+    let sound = ctx.folder.join("meeting-audio").join("1");
+    std::fs::create_dir_all(&sound).unwrap();
+    std::fs::write(sound.join("mic.wav"), b"RIFF").unwrap();
+    std::fs::write(sound.join("computer.wav"), b"RIFF").unwrap();
     store.set_audio_path(id, &sound).unwrap();
     drop(store);
     assert_eq!(failed(|out| delete(&ctx, id, out)), "meeting 1 is going on");
