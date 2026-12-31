@@ -143,6 +143,7 @@ filler_words = ["euh", "heu", "euhm", "hum", "hmm", "mmh", "uh", "um", "mm"]  # 
 [meeting]
 backend = "cpu"                               # where a meeting is decoded (see "Meetings"); the model is the one of [engine]
 keep_audio = false                            # true: the whole sound of each meeting is kept beside its text
+every = "10m"                                 # how often a meeting announces its progress to the programs that listen: "1m" to "60m", or "never"
 ```
 
 With `pause = true`, only the players Vocaline paused play again, and only if they are still paused.
@@ -340,7 +341,8 @@ goes. Two tracks are recorded: the microphone (`Me`) and the sound of the comput
 of a call, one voice for now).
 
 ```sh
-vocaline meeting start --title "Planning"   # gives its number and ends at once
+vocaline meeting start --title "Planning"   # gives its number and ends at once; --every 5m: how often it announces its progress
+vocaline meeting every 5m                   # changes that, for the meeting going on
 vocaline meeting status                     # how long, and how far behind the text is
 vocaline meeting pause                      # nothing is heard until resume; the pause is in the meeting
 vocaline meeting resume
@@ -358,6 +360,7 @@ $ vocaline meeting status
 recording 12 "Planning" for 42 min, since 14:00
   text     6 s behind
   sound    erased once written
+  announce every 10 min
 
 $ vocaline meeting stop
 finishing 12 "Planning": 9 s left to write
@@ -371,10 +374,11 @@ its input. With `--room`, several people are around the microphone: none of them
 `start`, `stop` and `status` take `--json`, and then print one object, times in
 ISO 8601 with their offset; `last` is the number of the last turn written, `behind_s` the seconds
 of sound heard and not yet written, `keeps_sound` whether the sound stays (see `keep_audio` below),
-`problems` what goes wrong right now (empty when nothing does, see below); with no meeting going on, `status` prints `{"meeting":null}`:
+`problems` what goes wrong right now (empty when nothing does, see below), `every` the pace at which
+its progress is announced (see below; null once it is over); with no meeting going on, `status` prints `{"meeting":null}`:
 
 ```json
-{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"problems":[]}
+{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"problems":[],"every":"10m"}
 ```
 
 An error is one sentence on the error output and an exit code that is not 0. Only one meeting
@@ -402,8 +406,19 @@ $ vocaline meeting status
 recording 12 "Planning" for 42 min, since 14:00
   text     6 s behind
   sound    erased once written
+  announce every 10 min
   problem  the mic track ended, it is opened again
 ```
+
+**Any program can follow a meeting.** A meeting announces itself on the session bus, with
+[bugle](https://github.com/KristenJestin/bugle), as `app.vocaline`: `MeetingStarted` (its number
+and its title), `MeetingProgressed` (the numbers of the first and the last turn written since the
+announcement before) and `MeetingEnded` (the number of its last turn, its duration, and whether it
+was cut). Vocaline knows none of those who listen and waits for none; never a word of what is said
+is in an event: a program reads the turns with `vocaline meeting read <n> --after <turn> --json`.
+`MeetingProgressed` comes every 10 minutes (`[meeting] every`, `meeting start --every 5m`,
+`meeting every 5m`: from `1m` to `60m`, or `never`), and only when there is something new.
+`docs/events.md` says the three events and their data, and how to watch them with `dbus-monitor`.
 
 **The service records, never the command.** `start` hands the order to the daemon and ends: the
 terminal or the script that ran it can be closed, the meeting goes on. The daemon is the one the

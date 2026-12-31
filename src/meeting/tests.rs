@@ -993,7 +993,7 @@ fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
     assert_eq!(
         start,
         format!(
-            r#"{{"meeting":1,"title":"Planning","status":"recording","started_at":"{started}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false,"problems":[]}}"#
+            r#"{{"meeting":1,"title":"Planning","status":"recording","started_at":"{started}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false,"problems":[],"every":"never"}}"#
         )
     );
     assert!(started.ends_with(":00"), "{started}");
@@ -1015,16 +1015,20 @@ fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
             .unwrap()
         )
         .unwrap(),
-        start.replace("recording", "done").replace(
-            "\"ended_at\":null",
-            &format!("\"ended_at\":\"{}\"", iso(T0 + 60_000))
-        )
+        // A meeting that is over has no pace: it is only the store that tells it.
+        start
+            .replace("recording", "done")
+            .replace(
+                "\"ended_at\":null",
+                &format!("\"ended_at\":\"{}\"", iso(T0 + 60_000))
+            )
+            .replace("\"every\":\"never\"", "\"every\":null")
     );
     // No title is null, and an error is one sentence.
     assert_eq!(
         desk.meetings.answer("start"),
         format!(
-            r#"{{"meeting":2,"title":null,"status":"recording","started_at":"{}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false,"problems":[]}}"#,
+            r#"{{"meeting":2,"title":null,"status":"recording","started_at":"{}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false,"problems":[],"every":"never"}}"#,
             iso(T0 + 60_000)
         )
     );
@@ -1919,7 +1923,7 @@ fn an_engine_that_does_not_start_is_one_error_however_many_tries_and_status_says
     assert!(
         desk.meetings
             .answer("status")
-            .ends_with(&format!(r#","problems":["{sentence}"]}}"#)),
+            .contains(&format!(r#","problems":["{sentence}"],"#)),
         "{}",
         desk.meetings.answer("status")
     );
@@ -2278,3 +2282,5 @@ fn a_problem_of_the_meeting_is_an_error_event_for_the_readers() {
     desk.engine.no_start.store(false, Ordering::SeqCst);
     desk.finish();
 }
+
+mod announcing;

@@ -4,7 +4,7 @@
 //! (`vocaline.service`), and ends. What launched it can be closed, the meeting goes on.
 
 use crate::config::Dirs;
-use crate::meeting::Report;
+use crate::meeting::{Every, Report};
 use crate::meeting_read;
 use crate::meeting_store::Store;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
@@ -33,6 +33,7 @@ pub enum Order {
         room: bool,
         yes: bool,
         json: bool,
+        every: Option<Every>,
     },
     Pause,
     Resume,
@@ -43,6 +44,8 @@ pub enum Order {
     Status {
         json: bool,
     },
+    /// How often the progress of the meeting going on is announced.
+    Every(Every),
     /// `list`, `read`, `export`, `name` and `delete`: they read the store, not the daemon.
     Reading(meeting_read::Order),
 }
@@ -53,7 +56,14 @@ pub fn parse(words: &[&str]) -> Result<Order, String> {
     if matches!(*verb, "list" | "read" | "export" | "name" | "delete") {
         return meeting_read::parse(verb, rest).map(Order::Reading);
     }
+    if *verb == "every" {
+        return match rest {
+            [pace] => pace.parse().map(Order::Every),
+            _ => Err("meeting every: expected a pace, such as 10m or never".into()),
+        };
+    }
     let mut title = String::new();
+    let mut every = None;
     let (mut room, mut yes, mut json, mut wait) = (false, false, false, false);
     while let Some((word, after)) = rest.split_first() {
         rest = after;
@@ -61,6 +71,11 @@ pub fn parse(words: &[&str]) -> Result<Order, String> {
             ("start", "--title") => {
                 let (given, after) = rest.split_first().ok_or("--title wants a title")?;
                 title = given.to_string();
+                rest = after;
+            }
+            ("start", "--every") => {
+                let (given, after) = rest.split_first().ok_or("--every wants a pace")?;
+                every = Some(given.parse()?);
                 rest = after;
             }
             ("start", "--room") => room = true,
@@ -76,6 +91,7 @@ pub fn parse(words: &[&str]) -> Result<Order, String> {
             room,
             yes,
             json,
+            every,
         }),
         "pause" => Ok(Order::Pause),
         "resume" => Ok(Order::Resume),
@@ -126,6 +142,7 @@ pub fn run(order: Order, dirs: &Dirs, out: &mut impl Write) -> Result<(), String
             room,
             yes,
             json,
+            every,
         } => {
             let stdin = io::stdin();
             let terminal = stdin.is_terminal();
@@ -139,10 +156,19 @@ pub fn run(order: Order, dirs: &Dirs, out: &mut impl Write) -> Result<(), String
                     &mut asking as &mut dyn Write,
                 )),
             )?;
-            let ask = serde_json::json!({ "title": title, "room": room });
+            let mut ask = serde_json::json!({ "title": title, "room": room });
+            if let Some(every) = every {
+                ask["every"] = every.to_string().into();
+            }
             let report = start(&socket, &ask.to_string(), &Systemd, SERVICE_WAIT)?;
             show(out, &report, json, Shown::Started)
         }
+        Order::Every(every) => show(
+            out,
+            &order_daemon(&socket, &format!("every {every}"))?,
+            false,
+            Shown::Paced,
+        ),
         Order::Pause => show(out, &order_daemon(&socket, "pause")?, false, Shown::Started),
         Order::Resume => show(
             out,
@@ -282,6 +308,7 @@ enum Shown {
     Stopped,
     Done,
     Status,
+    Paced,
 }
 
 fn show(out: &mut impl Write, report: &Report, json: bool, shown: Shown) -> Result<(), String> {
@@ -303,6 +330,12 @@ fn human(report: &Report, shown: Shown, now: jiff::Timestamp) -> String {
         Shown::Stopped if report.behind_s == 0 => format!("{name}: nothing left to write"),
         Shown::Stopped => format!("{name}: {} s left to write", report.behind_s),
         Shown::Done => format!("{name}: {} turns written", report.last),
+        Shown::Paced => match report.every {
+            Some(Every::Minutes(minutes)) => {
+                format!("{name}: its progress is announced every {minutes} min")
+            }
+            _ => format!("{name}: its progress is never announced"),
+        },
         Shown::Status => {
             let started: Option<jiff::Timestamp> = report.started_at.parse().ok();
             let since = started.map_or(String::new(), |started| {
@@ -318,13 +351,18 @@ fn human(report: &Report, shown: Shown, now: jiff::Timestamp) -> String {
             } else {
                 "erased once written"
             };
+            let announced = match report.every {
+                Some(Every::Minutes(minutes)) => format!("\n  announce every {minutes} min"),
+                Some(Every::Never) => "\n  announce never".to_string(),
+                None => String::new(),
+            };
             let problems: String = report
                 .problems
                 .iter()
                 .map(|problem| format!("\n  problem  {problem}"))
                 .collect();
             format!(
-                "{name}{since}\n  text     {} s behind\n  sound    {sound}{problems}",
+                "{name}{since}\n  text     {} s behind\n  sound    {sound}{announced}{problems}",
                 report.behind_s
             )
         }

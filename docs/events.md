@@ -157,6 +157,66 @@ and a reader that does not know it ignores it, as it ignores any unknown type.
   as long as it lasts, and no more once it is over. An `error` of a meeting is not followed by a
   `state`.
 
+### A meeting on the session bus
+
+The event stream is for a program that stays connected to the daemon. A meeting also announces
+three events on the D-Bus session bus, with [bugle](https://github.com/KristenJestin/bugle), so
+that any program can follow it without being connected to anything of Vocaline: Vocaline is told
+nothing of who listens, or whether anybody does. Linux only, for now.
+
+An event is a D-Bus signal of the session bus: the path is `/app/vocaline`, the interface
+`app.vocaline`, the member the name of the event, and its only argument a string, the JSON of its
+data.
+
+| Event | Data |
+|---|---|
+| `MeetingStarted` | `meeting`: its number; `title`: the title, null when none was given |
+| `MeetingProgressed` | `meeting`; `first` and `last`: the numbers of the first and the last turn written since the announcement before |
+| `MeetingEnded` | `meeting`; `last`: the number of its last turn; `duration_s`: seconds from its start to its end, pauses included; `cut`: true when the machine or the service stopping ended it |
+
+```sh
+$ dbus-monitor --session "type='signal',interface='app.vocaline'"
+signal time=1798722034.307648 sender=:1.1 -> destination=(null destination) serial=1 path=/app/vocaline; interface=app.vocaline; member=MeetingStarted
+   string "{"meeting":1,"title":"Budget review"}"
+signal time=1798722094.312369 sender=:1.2 -> destination=(null destination) serial=4 path=/app/vocaline; interface=app.vocaline; member=MeetingProgressed
+   string "{"first":1,"last":5,"meeting":1}"
+signal time=1798722160.487624 sender=:1.4 -> destination=(null destination) serial=10 path=/app/vocaline; interface=app.vocaline; member=MeetingEnded
+   string "{"cut":false,"duration_s":125,"last":15,"meeting":1}"
+```
+
+`busctl --user monitor --match "type='signal',interface='app.vocaline'"` shows the same. The keys
+of the JSON are in no given order. A program of its own listens with bugle (`bugle::listen("app.vocaline")`).
+
+- **Never a word of what is said.** The title a person gave the meeting is the only text. A
+  program reads the words with `vocaline meeting read <meeting> --after <n> --json`, from the last
+  turn it has: `last` of the event it has just got.
+- **An event is news, not the thing itself, and bugle keeps none.** A program that was not
+  listening has missed what was announced; the next event, or `read --after`, gives the rest. A
+  program that listens does not ask anything of Vocaline, and Vocaline does not wait for it.
+- `MeetingStarted` comes once for a meeting: not when it goes on after a `resume`, and not when a
+  daemon that died takes it up again.
+- `MeetingProgressed` comes every 10 minutes by default, if turns were written since the last one:
+  the turns `first` to `last` are what to read. The number of a turn is the one `meeting read`
+  gives, and a `missed` turn and a `pause` have theirs, so `first` is always the turn after the
+  `last` before it. Nothing new, or a pause: no event, and the time of a pause is not counted. A
+  pace is whole minutes from `1m` to `60m`, or `never`:
+  - `[meeting] every = "10m"` in the configuration is the pace of every meeting;
+  - `vocaline meeting start --every 5m` gives one to the meeting it starts;
+  - `vocaline meeting every 5m` changes the pace of the meeting going on, from then on: the next
+    event comes that long after the change.
+
+  The pace of a meeting is kept with it: a daemon started again takes it up with the same pace.
+  `vocaline meeting status` says it, and `--json` holds it as `every` (`"10m"`, `"never"`).
+- `MeetingEnded` comes once the meeting is over **and everything said is in the store**, not
+  when `stop` is called: `last` is then the last turn of `meeting read`. The turns written after
+  the last `MeetingProgressed` are all given by it, with no other event. A meeting cut by the
+  machine going off, or by the service stopping for good, gets it too, with `cut` true, when the
+  daemon starts again and has written what it recorded.
+- A daemon that dies between an announcement and the note it keeps of it announces the same turns
+  again when it is started again: a program may read a range twice, never miss one. An event the
+  bus did not take (no session bus) is not counted as announced: the next one covers it.
+- A dictation announces nothing.
+
 ### What a reader can rely on
 
 - `utterance` is a number that only grows for as long as the daemon runs, across dictations.
