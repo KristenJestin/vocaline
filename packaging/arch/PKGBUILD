@@ -28,8 +28,8 @@ options=(!debug)
 # (crispasr-short-context.patch: --stream-short-context-sec). Its ggml and c2pa-audio are
 # submodules, and its tests fetch Catch2 at configure time: all are sources here, so the build
 # needs no network.
-_crispasr=0.8.42
-_ggml=c36dab89b662838f0f5d4826c399198c0b90bbfc
+_crispasr=0.8.61
+_ggml=b2c04a757044b418009c9ec7b36485429f0b714e
 _c2pa_audio=e40329b83f16f67bb5ddc7bb13ae18de0a9376fc
 _catch2=3.7.1
 source=("crispasr::git+https://github.com/CrispStrobe/CrispASR.git#tag=v$_crispasr"
@@ -37,11 +37,11 @@ source=("crispasr::git+https://github.com/CrispStrobe/CrispASR.git#tag=v$_crispa
         "c2pa-audio::git+https://github.com/CrispStrobe/c2pa-audio.git#commit=$_c2pa_audio"
         "catch2::git+https://github.com/catchorg/Catch2.git#tag=v$_catch2"
         crispasr-short-context.patch)
-sha256sums=('8891fd0a2130082e591ffb02d180630341b4bc140ac7fb7819e12abee12d9b02'
-            'd55bb0a99001dd675428907deb77193741a461da1fdfff21bc801ddb963995c2'
+sha256sums=('167388098569786ef3ef1be97bed3caba906bf83d4d38153812539bdef3af5a4'
+            '617e018f16c4e45b402088abf147204a05f99e818615e32b29f3d23648a22223'
             'c17e5033b8d476651b69bd7193eb9371876cf4375759789c153119298c503532'
             '63ff271325220bc5df168fd1efe694c80678dddac2889dd5603219b4383c3cbe'
-            '6c048d9de53f4e11511e523f9fc17e533c16699e067651631e33d164c9656003')
+            '2188ed1548b58cac45c35725eae6389b1f59a0bfe05784b386f799c3855ceb0a')
 
 _root=$(realpath "$startdir/../..")
 
@@ -113,6 +113,12 @@ _build_crispasr() {
   cmake --build "$srcdir/crispasr-build" --target crispasr-cli test-stream-finalize
 }
 
+# makepkg's LTO flags make the C of a crate (the SQLite of rusqlite) GCC bytecode, which Rust's
+# linker cannot read: fat objects hold the machine code too.
+_cargo_flags() {
+  export CFLAGS+=' -ffat-lto-objects'
+}
+
 build() {
   # Compiling CrispASR's CUDA kernels takes hours: CI keeps the bin/ it built, keyed on what
   # it is built from (.github/workflows/package.yml), and hands it back here when none of that
@@ -124,6 +130,7 @@ build() {
     _build_crispasr
   fi
 
+  _cargo_flags
   export CARGO_TARGET_DIR="$srcdir/target"
   export VOCALINE_ENGINE=/usr/lib/vocaline/crispasr/crispasr
   export VOCALINE_VERSION=$pkgver
@@ -133,6 +140,7 @@ build() {
 check() {
   "$srcdir/crispasr-build/bin/test-stream-finalize"
 
+  _cargo_flags
   export CARGO_TARGET_DIR="$srcdir/target"
   export VOCALINE_ENGINE=/usr/lib/vocaline/crispasr/crispasr
   export VOCALINE_VERSION=$pkgver
