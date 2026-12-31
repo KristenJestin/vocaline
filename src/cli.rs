@@ -3,6 +3,7 @@
 use crate::daemon::{Answer, Command};
 use crate::events::State;
 use crate::meeting_cli;
+use crate::update::Request;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -81,6 +82,17 @@ usage: vocaline <command>
   meeting delete <n>           delete a meeting that is over: its text, its voices, its sound
   setup                        download the model and the VAD model the configuration names,
                                if they are missing; their size is shown first
+  update [--beta | --stable | --version <v>]
+                               move the installed package to a release of GitHub, forward or
+                               back: with nothing, the latest of what is installed (a beta
+                               stays on the betas); --beta, the latest beta (or the latest
+                               stable release, if it is above it); --stable, the latest
+                               stable release, even when it is older than what is installed;
+                               --version, that one, such as 0.2.0-beta.7 or 0.2.0. It checks
+                               the package against the sha256 GitHub publishes, then runs
+                               `sudo pacman -U` in the terminal, which asks for the
+                               confirmation. Nothing is cut: it refuses while a meeting or a
+                               dictation goes on. The service is started again if it ran
   --version                    print the version and the commit it was built from";
 
 #[derive(Debug, PartialEq)]
@@ -101,6 +113,7 @@ pub enum Cli {
         json: bool,
     },
     Setup,
+    Update(Request),
     Version,
     Help,
     /// `meeting-helper …`: what a meeting runs apart from the daemon; never typed.
@@ -128,6 +141,7 @@ impl Cli {
             ["stats"] => Ok(Cli::Stats { json: false }),
             ["stats", "--json"] => Ok(Cli::Stats { json: true }),
             ["setup"] => Ok(Cli::Setup),
+            ["update", options @ ..] => update_options(options).map(Cli::Update),
             ["meeting-helper", rest @ ..] => Ok(Cli::Helper(
                 rest.iter().map(|word| word.to_string()).collect(),
             )),
@@ -138,6 +152,17 @@ impl Cli {
                 .ok_or_else(|| format!("unknown command: {word}")),
             _ => Err("expected one command".into()),
         }
+    }
+}
+
+fn update_options(words: &[&str]) -> Result<Request, String> {
+    match words {
+        [] => Ok(Request::Same),
+        ["--beta"] => Ok(Request::Beta),
+        ["--stable"] => Ok(Request::Stable),
+        ["--version", version] => version.parse().map(Request::Version),
+        ["--version"] => Err("update: --version wants a version, such as 0.2.0-beta.7".into()),
+        _ => Err("update: expected nothing, --beta, --stable or --version <version>".into()),
     }
 }
 
@@ -308,6 +333,40 @@ mod tests {
                 wanted: "Foobar".into()
             })
         );
+    }
+
+    #[test]
+    fn each_form_of_update_is_read() {
+        let update = |words: &[&str]| Cli::parse(&args(words));
+        assert_eq!(update(&["update"]), Ok(Cli::Update(Request::Same)));
+        assert_eq!(
+            update(&["update", "--beta"]),
+            Ok(Cli::Update(Request::Beta))
+        );
+        assert_eq!(
+            update(&["update", "--stable"]),
+            Ok(Cli::Update(Request::Stable))
+        );
+        assert_eq!(
+            update(&["update", "--version", "0.2.0-beta.7"]),
+            Ok(Cli::Update(Request::Version(
+                "0.2.0-beta.7".parse().unwrap()
+            )))
+        );
+        assert_eq!(
+            update(&["update", "--version", "v0.2.0"]),
+            Ok(Cli::Update(Request::Version("0.2.0".parse().unwrap())))
+        );
+        for wrong in [
+            &["update", "--beta", "--stable"][..],
+            &["update", "--version"],
+            &["update", "--version", "latest"],
+            &["update", "--version", "0.2.0", "--beta"],
+            &["update", "--yes"],
+            &["update", "0.2.0"],
+        ] {
+            assert!(update(wrong).is_err(), "{wrong:?}");
+        }
     }
 
     #[test]

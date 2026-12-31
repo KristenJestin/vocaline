@@ -15,6 +15,7 @@ mod rules;
 mod setup;
 mod stats;
 mod steady;
+mod update;
 mod vocabulary;
 
 use audio::{Microphone, PwOutput, PwRecord, WavFile};
@@ -23,6 +24,7 @@ use config::{Config, Dirs};
 use engine::CrispAsr;
 use output::{Hyprland, Output, Paste, Ports, Timing, Wayland, Wtype};
 use phrases::Fillers;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -89,6 +91,20 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Cli::Watch => cli::watch(&dirs.socket(), &mut std::io::stdout().lock())?,
+        Cli::Update(request) => {
+            let ports = update::Ports {
+                api: &update::CurlApi,
+                download: &setup::Curl,
+                packages: &update::Pacman,
+                unit: &meeting_cli::Systemd,
+                daemon: &update::Socket(dirs.socket()),
+                models: &update::ConfigModels(dirs.clone()),
+                // `sudo` and `pacman` ask on the terminal: stdin tells whether there is one.
+                terminal: std::io::stdin().is_terminal(),
+                scratch: &std::env::temp_dir(),
+            };
+            update::update(request, &ports, &mut std::io::stdout().lock())?;
+        }
         Cli::Setup => {
             let mut out = std::io::stdout().lock();
             let config = setup::configure(&dirs, &setup::NvidiaSmi, &mut out)?;

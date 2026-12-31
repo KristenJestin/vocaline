@@ -245,6 +245,20 @@ fn download(path: &Path, known: &Known, fetch: &dyn Fetch) -> Result<(), String>
 }
 
 fn check(path: &Path, known: &Known) -> Result<(), String> {
+    let (read, sha256) = digest(path)?;
+    if read == known.size && sha256 == known.sha256 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} does not match what was published ({read} bytes, sha256 {sha256}); \
+             nothing was kept",
+            known.name
+        ))
+    }
+}
+
+/// The size and the sha256 (lowercase hexadecimal) of a file.
+pub fn digest(path: &Path) -> Result<(u64, String), String> {
     let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 1 << 20];
@@ -264,18 +278,10 @@ fn check(path: &Path, known: &Known) -> Result<(), String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    if read == known.size && sha256 == known.sha256 {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} does not match what was published ({read} bytes, sha256 {sha256}); \
-             nothing was kept",
-            known.name
-        ))
-    }
+    Ok((read, sha256))
 }
 
-fn size(bytes: u64) -> String {
+pub fn size(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1e6)
 }
 
