@@ -420,6 +420,87 @@ media players.
 recordings instead of the microphone and the sound of the computer: to try a meeting without
 anyone speaking. Give both: without `--computer-file`, a meeting records what the computer plays.
 
+## Reading a meeting
+
+What a meeting wrote is read from its store, so none of these commands needs the daemon, and
+they work while the meeting goes on and long after. `<n>` is the number of a meeting; with none
+given, it is the one going on, otherwise the last one.
+
+```sh
+vocaline meeting list                       # the meetings, the most recent first
+vocaline meeting read 12                    # what was said
+vocaline meeting read 12 --after 44         # only what was written after turn 44
+vocaline meeting read --from 14:00 --to 14:10
+vocaline meeting read --last 5m --follow    # the last 5 minutes, then each turn as it comes
+vocaline meeting export 12 planning.md      # a Markdown file; with no path, a new file in
+                                            # this folder, named after its date and title
+vocaline meeting name 1 Sam                 # voice 1 is Sam, in the whole meeting, at once
+vocaline meeting delete 12                  # its text, its voices, its sound: nothing is left
+```
+
+```
+$ vocaline meeting list
+12  2026-12-31 14:00  58 min  Planning    Moi, Sam, Voix 2
+11  2026-12-30 10:30  24 min  (no title)  Moi, Voix 1
+
+$ vocaline meeting read 12 --after 40
+41  14:02:07  Moi     On commence par la livraison ?
+42  14:02:11  Sam     Oui, il reste deux points à vérifier.
+43  14:03:40  Voix 2  Je prends le premier.
+44  14:05:00  pause   3 min
+45  14:09:12  coupure 12 s
+
+$ vocaline meeting name 1 Sam
+voice 1 is Sam
+```
+
+- **Times** are those of the machine. `--from` and `--to` are times of the day of the meeting
+  (`14:00`, `14:00:30`): a meeting that passes midnight takes the first such time after its start,
+  and `--to` is not part of the answer. `--last 5m` (`30s`, `2h`, `1h30m`) counts from now for a
+  meeting going on, from its end for one that is over. `--last` does not go with `--from` or
+  `--to`.
+- **The words** `Me`, `Voice 2`, `pause` and the gap follow `language` in `[engine]`: `Moi`, `Voix 2`,
+  `pause`, `coupure` for `fr`, the English ones for anything else. Everything else, the commands
+  and the errors, is English, and so is all of the JSON. A voice the engine could not name or
+  number is a dash.
+- **A meeting that was cut** (the machine or the service stopped before `stop`) says so in `list`,
+  `read` and `export`; one that goes on says `recording`, `paused` or `finishing` in `list`.
+- **`export`** makes the file from the store each time and never reads it again, so a name given
+  after is in the next export. With no path it never takes the place of a file: the next one is
+  `…-2.md`. A file is private to you, like the store. Text that would be Markdown (a turn that
+  begins with `#`, `*` or a pipe) is escaped and stays text.
+- **`name`** may be given during the meeting or after, and the same name is the same person, so
+  two voices may have it (a person the engine took for two). `delete` refuses a meeting that
+  goes on.
+- An error is one sentence on the error output and an exit code that is not 0 (`there is no
+  meeting 99`). A machine with no meeting makes nothing when it is read: `list` says `no meeting`,
+  and `list --json` gives `{"meetings":[]}`.
+
+**For a program.** Start the meeting, ask again from where you were, and wait for the end:
+
+```sh
+vocaline meeting start --yes --json --title "Planning"   # once everyone has been told
+vocaline meeting read --after 0 --json                   # then --after <last>, again and again
+vocaline meeting stop --wait --json                      # answers once everything is written
+```
+
+```json
+{"meeting":12,"title":"Planning","status":"recording","last":42,"more":false,"turns":[
+  {"n":41,"kind":"speech","start":"2026-12-31T14:02:07+01:00","end":"2026-12-31T14:02:10+01:00","voice":0,"name":null,"text":"On commence par la livraison ?"},
+  {"n":42,"kind":"speech","start":"2026-12-31T14:02:11+01:00","end":"2026-12-31T14:02:15+01:00","voice":1,"name":"Sam","text":"Oui, il reste deux points à vérifier."}]}
+```
+
+`read --after <n> --json` gives the turns written after turn `n`, with neither a hole nor a
+repeat, even while the meeting is written: a turn is seen only with all those before it. `last`
+is the number to give to the next `--after`; with nothing new, `turns` is empty, `last` is the
+number that was given and the exit code is 0. `more` says that the answer was cut because it was
+long (200 turns): ask again at once with `--after <last>`. `status` says whether the meeting goes
+on (`recording`, `paused`, `finishing`) or is over (`done`, `cut`): when it is over and `turns`
+is empty, there is nothing more to wait for. A turn's `kind` is `speech`, `pause` or `missed`
+(a gap: nothing was heard); `voice` is 0 for you, `name` is the name given to the voice as it is
+now, and a pause or a gap has neither (its length is `end` minus `start`). `--follow` is for a
+person and does not go with `--json`.
+
 ## Statistics
 
 ```sh
