@@ -10,6 +10,9 @@
 //!   with the number of its last turn, which the turns written since the last `MeetingProgressed`
 //!   hang on.
 //!
+//! They are declared once, in `VOCALINE`, which is what `vocaline events --json` prints: bugle
+//! announces nothing else. It is called in one place, `System::emit`.
+//!
 //! What was said is never in an event, but the title a person gave the meeting. A program reads
 //! the turns with `vocaline meeting read`.
 //!
@@ -22,6 +25,7 @@
 //! announced either: the next one covers it.
 
 use super::{Going, Meetings, Shared, Status, Store};
+use bugle::{Declared, Description, Program};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use std::fmt;
@@ -32,24 +36,77 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
 
-/// Who speaks, for bugle.
-pub const SOURCE: &str = "app.vocaline";
+/// Vocaline, and all it announces.
+pub const VOCALINE: Program = Program::new(
+    "app.vocaline",
+    "Vocaline",
+    &[
+        Description {
+            name: "MeetingStarted",
+            when: "A meeting has just started to be recorded",
+            data: &[
+                ("meeting", "the number of the meeting"),
+                ("title?", "the title given to the meeting"),
+            ],
+            example: || json!({ "meeting": 12, "title": "Budget review" }),
+        },
+        Description {
+            name: "MeetingProgressed",
+            when: "New lines of the meeting are written: every 10 minutes unless another pace is \
+                   set, and only when there are some",
+            data: &[
+                ("meeting", "the number of the meeting"),
+                (
+                    "first",
+                    "the number of the first line written since the last announcement",
+                ),
+                ("last", "the number of the last line written"),
+            ],
+            example: || json!({ "meeting": 12, "first": 45, "last": 61 }),
+        },
+        Description {
+            name: "MeetingEnded",
+            when: "The meeting is over and everything said is written",
+            data: &[
+                ("meeting", "the number of the meeting"),
+                (
+                    "last",
+                    "the number of the last line written, 0 when there is none",
+                ),
+                (
+                    "duration_s",
+                    "seconds from the start to the end, pauses included",
+                ),
+                (
+                    "cut",
+                    "true when the machine or the service stopping ended the meeting",
+                ),
+            ],
+            example: || json!({ "meeting": 12, "last": 128, "duration_s": 3720, "cut": false }),
+        },
+    ],
+)
+.more("vocaline meeting read <id>");
+
+const STARTED: Declared = VOCALINE.event("MeetingStarted");
+const PROGRESSED: Declared = VOCALINE.event("MeetingProgressed");
+const ENDED: Declared = VOCALINE.event("MeetingEnded");
 
 /// How often a meeting looks at whether its progress is due.
 const PACE_TICK: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1_000 });
 
 /// What announces: bugle on the session bus, or a fake in a test.
 pub trait Bugle: Send + Sync {
-    /// Tells `name` with `data`; an error when the system could not be told.
-    fn emit(&self, name: &str, data: &Value) -> Result<(), String>;
+    /// Tells `event` with `data`; an error when the system could not be told.
+    fn emit(&self, event: Declared, data: &Value) -> Result<(), String>;
 }
 
-/// bugle, on the session bus. Nobody listening is not an error.
+/// bugle, on the session bus: the only place that calls it. Nobody listening is not an error.
 pub struct System;
 
 impl Bugle for System {
-    fn emit(&self, name: &str, data: &Value) -> Result<(), String> {
-        match bugle::emit(SOURCE, name, data) {
+    fn emit(&self, event: Declared, data: &Value) -> Result<(), String> {
+        match bugle::emit(event, data) {
             None => Ok(()),
             Some(error) => Err(error.to_string()),
         }
@@ -123,72 +180,23 @@ impl<'de> Deserialize<'de> for Every {
     }
 }
 
-/// An event of a meeting, as it goes out.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Announcement {
-    Started {
-        meeting: i64,
-        title: Option<String>,
-    },
-    Progressed {
-        meeting: i64,
-        first: i64,
-        last: i64,
-    },
-    Ended {
-        meeting: i64,
-        last: i64,
-        duration_s: i64,
-        cut: bool,
-    },
-}
-
-impl Announcement {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Announcement::Started { .. } => "MeetingStarted",
-            Announcement::Progressed { .. } => "MeetingProgressed",
-            Announcement::Ended { .. } => "MeetingEnded",
-        }
-    }
-
-    pub fn data(&self) -> Value {
-        match self {
-            Announcement::Started { meeting, title } => {
-                json!({ "meeting": meeting, "title": title })
-            }
-            Announcement::Progressed {
-                meeting,
-                first,
-                last,
-            } => json!({ "meeting": meeting, "first": first, "last": last }),
-            Announcement::Ended {
-                meeting,
-                last,
-                duration_s,
-                cut,
-            } => json!({ "meeting": meeting, "last": last, "duration_s": duration_s, "cut": cut }),
-        }
-    }
-}
-
 /// Run by the herald once the event was sent: whether the system took it.
 type Then = Box<dyn FnOnce(bool) + Send>;
 
 /// The thread that announces: it is sent to and never waited for.
 pub(super) struct Herald {
-    send: Sender<(Announcement, Option<Then>)>,
+    send: Sender<(Declared, Value, Option<Then>)>,
 }
 
 impl Herald {
     fn new(port: Arc<dyn Bugle>) -> Herald {
-        let (send, receive) = mpsc::channel::<(Announcement, Option<Then>)>();
+        let (send, receive) = mpsc::channel::<(Declared, Value, Option<Then>)>();
         thread::spawn(move || {
             // Told once as long as the system does not take them: no meeting is a stream of
             // lines in the log.
             let failing = AtomicBool::new(false);
-            for (announcement, then) in receive {
-                let sent = port.emit(announcement.name(), &announcement.data());
+            for (event, data, then) in receive {
+                let sent = port.emit(event, &data);
                 match &sent {
                     Err(e) if !failing.swap(true, Ordering::Relaxed) => {
                         eprintln!("vocaline: the meetings are not announced: {e}");
@@ -243,10 +251,10 @@ impl Pace {
 
 impl Shared {
     /// Sends an event to the herald, if the daemon announces; never waits.
-    fn announce(&self, announcement: Announcement, then: Option<Then>) {
+    fn announce(&self, event: Declared, data: Value, then: Option<Then>) {
         if let Some(heralding) = self.heralding.get() {
             // The herald lives as long as the daemon: a send that fails has nobody to tell.
-            let _ = heralding.herald.send.send((announcement, then));
+            let _ = heralding.herald.send.send((event, data, then));
         }
     }
 
@@ -264,10 +272,11 @@ impl Shared {
 
     pub(super) fn announce_started(&self, going: &Going) {
         self.announce(
-            Announcement::Started {
-                meeting: going.id,
-                title: (!going.title.is_empty()).then(|| going.title.clone()),
-            },
+            STARTED,
+            json!({
+                "meeting": going.id,
+                "title": (!going.title.is_empty()).then_some(&going.title),
+            }),
             None,
         );
     }
@@ -349,11 +358,8 @@ impl Meetings {
         going.pace.announced = last;
         let this = self.clone();
         self.shared.announce(
-            Announcement::Progressed {
-                meeting: id,
-                first,
-                last,
-            },
+            PROGRESSED,
+            json!({ "meeting": id, "first": first, "last": last }),
             Some(Box::new(move |taken| this.noted(id, last, taken))),
         );
         true
@@ -387,12 +393,13 @@ impl Meetings {
             Ok(Some(meeting)) => {
                 let ended = meeting.ended_at.unwrap_or(meeting.started_at);
                 self.shared.announce(
-                    Announcement::Ended {
-                        meeting: id,
-                        last: meeting.last,
-                        duration_s: ((ended - meeting.started_at) / 1000).max(0),
-                        cut,
-                    },
+                    ENDED,
+                    json!({
+                        "meeting": id,
+                        "last": meeting.last,
+                        "duration_s": ((ended - meeting.started_at) / 1000).max(0),
+                        "cut": cut,
+                    }),
                     None,
                 );
             }

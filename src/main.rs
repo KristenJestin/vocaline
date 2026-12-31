@@ -58,10 +58,15 @@ fn run(cli: Cli) -> Result<(), String> {
         println!("{}", cli::version_line());
         return Ok(());
     }
+    // Nor does the list of what is announced: a program asks before Vocaline ever ran.
+    if cli == Cli::Events {
+        println!("{:#}", meeting::VOCALINE.describe());
+        return Ok(());
+    }
     let dirs = Dirs::from_env()?;
     match cli {
         Cli::Help => println!("{}", cli::USAGE),
-        Cli::Version | Cli::Helper(_) => unreachable!("answered above"),
+        Cli::Version | Cli::Events | Cli::Helper(_) => unreachable!("answered above"),
         Cli::Daemon {
             audio_file,
             computer_file,

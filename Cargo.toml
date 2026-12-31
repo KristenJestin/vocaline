@@ -6,7 +6,7 @@ license = "AGPL-3.0-only"
 description = "Live local dictation: the phrase shows while you speak, and is pasted at the pause"
 
 [dependencies]
-bugle = { git = "https://github.com/KristenJestin/bugle", tag = "v0.1.0" }
+bugle = { git = "https://github.com/KristenJestin/bugle", tag = "v0.2.0" }
 jiff = { version = "0.2.38", default-features = false, features = ["std", "tz-system", "serde"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustix = { version = "1", features = ["event", "fs", "process", "time"] }

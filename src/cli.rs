@@ -80,6 +80,8 @@ usage: vocaline <command>
   meeting name <voice> <name> [--meeting <n>]
                                give a voice of a meeting the name of a person
   meeting delete <n>           delete a meeting that is over: its text, its voices, its sound
+  events --json                every event Vocaline announces on the session bus: its name, when
+                               it comes, its fields and an example. It needs no daemon
   setup                        download the model and the VAD model the configuration names,
                                if they are missing; their size is shown first
   update [--beta | --stable | --version <v>]
@@ -112,6 +114,8 @@ pub enum Cli {
     Stats {
         json: bool,
     },
+    /// What is announced with bugle, as JSON.
+    Events,
     Setup,
     Update(Request),
     Version,
@@ -140,6 +144,8 @@ impl Cli {
             }),
             ["stats"] => Ok(Cli::Stats { json: false }),
             ["stats", "--json"] => Ok(Cli::Stats { json: true }),
+            ["events", "--json"] => Ok(Cli::Events),
+            ["events", ..] => Err("events: expected --json".into()),
             ["setup"] => Ok(Cli::Setup),
             ["update", options @ ..] => update_options(options).map(Cli::Update),
             ["meeting-helper", rest @ ..] => Ok(Cli::Helper(
@@ -366,6 +372,14 @@ mod tests {
             &["update", "0.2.0"],
         ] {
             assert!(update(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn events_is_read_with_json_only() {
+        assert_eq!(Cli::parse(&args(&["events", "--json"])), Ok(Cli::Events));
+        for wrong in [&["events"][..], &["events", "--json", "more"]] {
+            assert!(Cli::parse(&args(wrong)).is_err(), "{wrong:?}");
         }
     }
 

@@ -100,7 +100,7 @@ mod helper;
 mod server;
 mod voices;
 
-pub use announce::{Every, System};
+pub use announce::{Every, System, VOCALINE};
 pub use echo::{Cancel, Canceller};
 pub use helper::{HelperEcho, HelperVoices, run_helper};
 pub use server::{CrispServer, Heard, Server, Transcriber};

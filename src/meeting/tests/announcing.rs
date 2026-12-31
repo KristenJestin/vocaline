@@ -1,8 +1,9 @@
 // What a meeting announces with bugle (`docs/events.md`): the three events, on a fake bus. No test
 // touches a session bus.
 
-use super::super::announce::Bugle;
+use super::super::announce::{Bugle, VOCALINE};
 use super::*;
+use bugle::Declared;
 use serde_json::{Value, json};
 
 /// A session bus a test holds in its hand: it hears what is emitted, and can be missing, deaf or
@@ -59,8 +60,11 @@ impl FakeBus {
 }
 
 impl Bugle for FakeBus {
-    fn emit(&self, name: &str, data: &Value) -> Result<(), String> {
+    fn emit(&self, event: Declared, data: &Value) -> Result<(), String> {
+        let name = &name_of(event);
         self.tried.fetch_add(1, Ordering::SeqCst);
+        // On the thread that announces: a test that waits for the event then says it never came.
+        as_declared(name, data).unwrap();
         if !self.up.load(Ordering::SeqCst) {
             return Err("no session bus".into());
         }
@@ -85,6 +89,42 @@ impl Bugle for FakeBus {
         self.sent.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
+}
+
+/// The name of an event: bugle shows it nowhere but in its `Debug`.
+fn name_of(event: Declared) -> String {
+    let shown = format!("{event:?}");
+    let (_, after) = shown.split_once("name: \"").expect("a name");
+    after.split_once('"').expect("its end").0.to_string()
+}
+
+/// What bugle checks before it sends, on the fake bus as well: the fields that are declared, each
+/// of the type its example shows; one that may be absent can be null.
+fn as_declared(name: &str, data: &Value) -> Result<(), String> {
+    let list = VOCALINE.describe();
+    let event = list["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["name"] == name)
+        .ok_or_else(|| format!("{name} is not declared"))?;
+    let (told, declared) = (
+        data.as_object().unwrap(),
+        event["data"].as_object().unwrap(),
+    );
+    if let Some(field) = told.keys().find(|field| !declared.contains_key(*field)) {
+        return Err(format!("{name}: {field} is not declared"));
+    }
+    for (field, words) in declared {
+        let value = told.get(field).unwrap_or(&Value::Null);
+        let optional = words.as_str().unwrap().ends_with("(may be absent)");
+        let same =
+            std::mem::discriminant(value) == std::mem::discriminant(&event["example"][field]);
+        if !(same || optional && value.is_null()) {
+            return Err(format!("{name}: {field} is {value}"));
+        }
+    }
+    Ok(())
 }
 
 /// A desk whose meetings announce on a fake bus, at `every` unless a meeting says otherwise.
@@ -642,5 +682,69 @@ fn a_pace_is_written_as_it_is_read() {
             serde_json::from_str::<Every>(&format!("{text:?}")).unwrap(),
             every
         );
+    }
+}
+
+#[test]
+fn every_example_is_what_its_event_declares() {
+    VOCALINE.check().unwrap();
+}
+
+#[test]
+fn every_event_declared_is_announced_with_its_fields_and_their_types() {
+    let mut told = Vec::new();
+    // With a title and turns, then with no title and nothing said: what can be missing is.
+    for (title, words) in [("Planning", Some("alpha")), ("", None)] {
+        let (desk, bus) = announcing(&format!("declared-{title}"), Every::Minutes(10));
+        let id = desk.meetings.start(title, false).unwrap().meeting;
+        if let Some(words) = words {
+            say(&desk, id, words, 1);
+            advance(&desk, 10);
+            bus.wait_for(2);
+        }
+        desk.finish();
+        bus.wait_for(if words.is_some() { 3 } else { 2 });
+        told.extend(bus.events());
+    }
+    for (name, data) in &told {
+        as_declared(name, data).unwrap();
+    }
+
+    // And nothing is declared that is never announced.
+    let mut told: Vec<&str> = told.iter().map(|(name, _)| name.as_str()).collect();
+    told.sort();
+    told.dedup();
+    let list = VOCALINE.describe();
+    let mut declared: Vec<&str> = list["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["name"].as_str().unwrap())
+        .collect();
+    declared.sort();
+    assert_eq!(told, declared);
+}
+
+#[test]
+fn an_event_that_is_not_as_declared_is_seen() {
+    let right = json!({ "meeting": 1, "first": 1, "last": 2 });
+    assert_eq!(as_declared("MeetingProgressed", &right), Ok(()));
+    for (name, data) in [
+        ("MeetingForgotten", right),
+        ("MeetingProgressed", json!({ "meeting": 1, "first": 1 })),
+        (
+            "MeetingProgressed",
+            json!({ "meeting": 1, "first": 1, "last": "2" }),
+        ),
+        (
+            "MeetingProgressed",
+            json!({ "meeting": 1, "first": 1, "last": null }),
+        ),
+        (
+            "MeetingProgressed",
+            json!({ "meeting": 1, "first": 1, "last": 2, "more": 3 }),
+        ),
+    ] {
+        assert!(as_declared(name, &data).is_err(), "{name} {data}");
     }
 }
