@@ -19,7 +19,7 @@ sudo pacman -U vocaline-*.pkg.tar.zst
 ```
 
 It installs `vocaline`, a systemd user unit, this documentation, and the engine under
-`/usr/lib/vocaline/crispasr`: [CrispASR](https://github.com/CrispStrobe/CrispASR) 0.8.42 (MIT),
+`/usr/lib/vocaline/crispasr`: [CrispASR](https://github.com/CrispStrobe/CrispASR) 0.8.61 (MIT),
 built from its source with Vocaline's patch (below), with the CUDA backend and the CPU backends,
 which it loads at run time: the same binary runs on a machine without CUDA. For the `cuda`
 backend, install `cuda` too. The `vulkan` backend is not in it: point `command` at CrispASR's
@@ -88,7 +88,7 @@ not part of CrispASR; it is installed with CrispASR's licence.
 to use another one. The package itself is built by `makepkg` in `packaging/arch`, CrispASR
 with it (long: CUDA for six GPU architectures).
 
-To build only the patched CrispASR, from a clone of it at `v0.8.42` with its submodules:
+To build only the patched CrispASR, from a clone of it at `v0.8.61` with its submodules:
 
 ```sh
 git apply /path/to/vocaline/packaging/arch/crispasr-short-context.patch
