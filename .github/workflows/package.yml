@@ -1,12 +1,14 @@
 # The Arch package is what gets installed, so CI builds it: on a pull request to check it before
-# the merge, on `dev` to publish it as the rolling `dev` pre-release, on a `v*` tag as a release.
+# the merge, on `dev` to publish it as a numbered beta (v0.2.0-beta.7, never replaced), on a
+# stable tag vX.Y.Z as a release. tools/version.sh makes the numbers and names from the commit.
 name: package
 
 on:
   pull_request:
   push:
     branches: [dev]
-    tags: ['v*']
+    # Stable tags only: a beta tag made by the publication must never be built as a release.
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
 permissions:
   contents: read
@@ -33,6 +35,11 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # Before the hours of the build. Only a push to dev is refused: a pull request must stay
+      # green the day after a release, when the base is not raised yet.
+      - name: Refuse a base that is already released
+        if: github.event_name == 'push' && github.ref == 'refs/heads/dev'
+        run: tools/version.sh check-base
       - name: Install what the package needs to build and to run
         working-directory: packaging/arch
         run: |
@@ -99,9 +106,14 @@ jobs:
         with:
           path: /crispasr-built
           key: ${{ steps.keys.outputs.engine }}
+      # The updater downloads the package by this name: it must be the one the script announces.
       - name: Check the package
         working-directory: packaging/arch
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          expected=$("$GITHUB_WORKSPACE/tools/version.sh" package)
+          ls ./*.pkg.tar.zst
+          test "$(ls ./*.pkg.tar.zst)" = "./$expected"
           pacman -Qip ./*.pkg.tar.zst
           pacman -Qlp ./*.pkg.tar.zst
           namcap ./*.pkg.tar.zst
@@ -131,19 +143,49 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
+      # The checkout first: it cleans the folder the package is restored into.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/cache/restore@v4
         with:
           key: package-${{ github.run_id }}
           path: dist
           fail-on-cache-miss: true
-      # One `dev` pre-release, replaced each time: its tag moves to the commit just built. The tag
-      # is not `dev`: a tag named like the branch makes `git push origin dev` ambiguous.
-      - name: Publish the dev pre-release
+      # One pre-release per push to dev, named by its commit, never replaced. On a commit that
+      # already carries its stable tag the number is the plain version: the tag's own run
+      # publishes that release, and nothing here is touched.
+      - name: Publish the beta
         if: github.ref == 'refs/heads/dev'
         run: |
-          gh release delete dev-latest --yes --cleanup-tag || true
-          gh release create dev-latest dist/*.pkg.tar.zst --prerelease --target "$GITHUB_SHA" \
-            --title "dev" --notes "The integration branch, built from $GITHUB_SHA."
+          set -euo pipefail
+          version=$(tools/version.sh version)
+          case "$version" in
+            *-beta.*) ;;
+            *) echo "$version is a stable release: published by its tag"; exit 0 ;;
+          esac
+          tag=$(tools/version.sh tag)
+          # The commit subjects go through a file: they may hold backticks or quotes.
+          tools/version.sh notes > "$RUNNER_TEMP/notes.md"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag is already published"
+          else
+            gh release create "$tag" dist/*.pkg.tar.zst --prerelease --latest=false \
+              --target "$GITHUB_SHA" --title "$version" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+          # The rolling pre-release this replaces goes once the first beta is out (a no-op after).
+          if gh release view dev-latest > /dev/null 2>&1; then
+            gh release delete dev-latest --yes --cleanup-tag
+          fi
+          # The ten latest betas stay. The script only ever names a vX.Y.Z-beta.N tag, and only
+          # the pre-releases are listed to it: a stable release cannot be reached.
+          gh release list --limit 200 --json tagName,isPrerelease \
+            --jq '.[] | select(.isPrerelease) | .tagName' \
+            | tools/prune-betas.sh 10 > "$RUNNER_TEMP/doomed"
+          while read -r old; do
+            gh release delete "$old" --yes --cleanup-tag
+          done < "$RUNNER_TEMP/doomed"
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
