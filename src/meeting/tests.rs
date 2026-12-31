@@ -1706,6 +1706,42 @@ fn the_microphone_gone_and_back_what_was_not_heard_is_missed_and_the_other_track
 }
 
 #[test]
+fn a_short_piece_is_decoded_with_what_was_said_before_on_its_track_and_written_once() {
+    let desk = desk(
+        "short-piece",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let long = ["alpha bravo"; 5].join(" ");
+    desk.mic.say(&sentence(&long));
+    desk.mic.say(&quiet(1.0));
+    wait_until("the long piece is written", || desk.turns(id).len() == 1);
+    desk.computer.say(&sentence("charlie"));
+    desk.computer.say(&quiet(1.0));
+    wait_until("the first of the computer is written", || {
+        desk.turns(id).len() == 2
+    });
+    desk.mic.say(&sentence("delta"));
+    desk.mic.say(&quiet(1.0));
+    desk.finish();
+    assert_eq!(
+        said(&desk.turns(id)),
+        [
+            (Some(0), long),
+            (Some(1), "charlie".into()),
+            (Some(0), "delta".into())
+        ]
+    );
+    // The long one as it is, the first of the computer in silence (nothing of the microphone),
+    // the last with the long one before it.
+    let pieces = desk.engine.pieces.lock().unwrap();
+    let seconds: Vec<usize> = pieces.iter().map(|n| (n + S / 2) / S).collect();
+    assert_eq!(seconds, [4, 3, 5]);
+}
+
+#[test]
 fn an_engine_that_never_answers_makes_each_piece_a_missed_turn_and_the_meeting_goes_on() {
     let desk = desk(
         "hang",
