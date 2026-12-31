@@ -85,6 +85,10 @@ git config core.hooksPath .githooks     # once per clone: the commit-msg and pre
 - The engine, the microphone, the clipboard and the window manager are reached through traits
   (ports), so the logic around them is tested with fakes.
 - A comment says why, not what.
+- A change of the schema of the meetings file only adds (a table, a column that may be empty or
+  has a default) and removes or renames nothing, and every query names its columns, so an
+  earlier version goes on reading and writing a file a newer one changed; a change that cannot
+  be like that is marked `breaking` in `MIGRATIONS`, and the earlier versions refuse the file.
 
 ## Testing
 
