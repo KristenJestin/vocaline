@@ -542,7 +542,7 @@ fn a_long_talk_with_pauses_on_both_tracks_is_written_once_each_on_its_track() {
             .lock()
             .unwrap()
             .iter()
-            .all(|n| *n <= 12 * S)
+            .all(|n| *n <= 11 * S)
     );
     assert!(
         computer_said.len() > 3,

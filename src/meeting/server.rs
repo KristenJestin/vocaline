@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 const THREADS: u32 = 4;
 /// How long the model may take to load.
 const LOADING: Duration = Duration::from_secs(300);
-/// How long a piece may take to be answered: a piece is 12 s at most, which a busy laptop decodes
+/// How long a piece may take to be answered: a piece is 11 s at most, which a busy laptop decodes
 /// in well under this. An engine that has not answered by then is stuck, and started again.
 const ANSWER: Duration = Duration::from_secs(120);
 /// How long the engine may take to say whether it is loaded.
