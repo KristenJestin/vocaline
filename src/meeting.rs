@@ -32,6 +32,16 @@
 //!   believed for 10 minutes, so music does not start the engine again and again.
 //! - **A piece that cannot be put on the disk** (a full disk) is a turn `missed` of its voice.
 //!
+//! # What it tells
+//!
+//! Every change of the meeting (it starts, is paused, goes on, is stopped, is over, is taken up
+//! or cut) and every problem (the engine that does not start or fails piece after piece, a track
+//! that is lost) goes to `Shared::tell`, the one place, as an `Event` for whoever `tell_to` gave.
+//! It is called under the lock of the meeting, from the thread that makes the change: the events
+//! come in the order of the changes, and what is told to must not wait (the daemon sends them to
+//! its own thread). A problem is told once as long as it lasts, and is in `Report::problems`
+//! until it is over.
+//!
 //! # On the disk
 //!
 //! Everything a daemon started again needs to take a meeting up is in the store and in its
@@ -68,7 +78,7 @@ mod server;
 pub use server::{CrispServer, Server, Transcriber};
 
 use crate::audio::{Capture, Microphone, SAMPLE_RATE};
-use crate::events::State;
+use crate::events::{Event, State};
 use crate::meeting_store::{Ending, Kind, NewTurn, Status, Store};
 use crate::phrases::Fillers;
 use crate::stats::count_words;
@@ -204,6 +214,10 @@ pub struct Report {
     pub behind_s: u64,
     /// The whole sound stays on the disk once the text is written (`[meeting] keep_audio`).
     pub keeps_sound: bool,
+    /// What goes wrong at this moment, one sentence each: the engine does not start, a track is
+    /// lost. Empty once it is over.
+    #[serde(default)]
+    pub problems: Vec<String>,
 }
 
 /// The time of `ms` where the machine is, with its offset.
@@ -229,6 +243,7 @@ impl Report {
             last: meeting.last,
             behind_s: (behind + u64::from(SAMPLE_RATE) / 2) / u64::from(SAMPLE_RATE),
             keeps_sound: meeting.audio_path.is_some(),
+            problems: Vec::new(),
         }
     }
 }
@@ -250,10 +265,24 @@ struct Shared {
     changed: Condvar,
     /// A test killed this daemon: nothing more is done, as after a `kill -9`.
     dead: AtomicBool,
+    /// Where the changes of the meeting and its problems are told, as events (`tell_to`).
+    told: Mutex<Vec<Teller>>,
+}
+
+/// Who is told what the meeting does (`Meetings::tell_to`).
+type Teller = Box<dyn Fn(Event) + Send + Sync>;
+
+/// What can go wrong while a meeting is recorded, told once as long as it lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Problem {
+    /// The engine does not start, or fails piece after piece.
+    Engine,
+    Track(Track),
 }
 
 struct Going {
     id: i64,
+    title: String,
     status: Status,
     /// What `meeting.json` says.
     about: About,
@@ -270,6 +299,8 @@ struct Going {
     holes: Vec<(i64, i64)>,
     /// The folder the whole sound is kept in, when it is.
     kept: Option<PathBuf>,
+    /// What goes wrong now, each with the sentence that told it.
+    problems: Vec<(Problem, String)>,
 }
 
 /// `meeting.json`: what the store does not say and a daemon started again needs.
@@ -334,6 +365,7 @@ impl Meetings {
                 going: Mutex::new(None),
                 changed: Condvar::new(),
                 dead: AtomicBool::new(false),
+                told: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -428,6 +460,7 @@ impl Meetings {
         let run = Arc::new(AtomicBool::new(true));
         *going = Some(Going {
             id,
+            title: title.trim().to_string(),
             status: Status::Recording,
             about,
             folder,
@@ -437,7 +470,9 @@ impl Meetings {
             open: [0, 0],
             holes: Vec::new(),
             kept,
+            problems: Vec::new(),
         });
+        shared.tell(going.as_ref().expect("made above").seen());
         drop(going);
         self.record(Track::Mic, Some(mic), &run, (now, since_boot));
         self.record(Track::Computer, Some(computer), &run, (now, since_boot));
@@ -462,6 +497,8 @@ impl Meetings {
                     // On the disk: a pause has no sound to date it after a crash.
                     going.about.paused_at = Some(self.shared.ports.clock.now());
                     going.save();
+                    going.clear_tracks();
+                    self.shared.tell(going.seen());
                 }
                 Status::Paused => {}
                 _ => return Err(format!("meeting {} is finishing", going.id)),
@@ -505,6 +542,7 @@ impl Meetings {
         going.run = Arc::clone(&run);
         going.status = Status::Recording;
         going.recording += 2;
+        shared.tell(going.seen());
         drop(guard);
         self.record(Track::Mic, Some(mic), &run, (now, since_boot));
         self.record(Track::Computer, Some(computer), &run, (now, since_boot));
@@ -527,6 +565,8 @@ impl Meetings {
                     going.status = Status::Finishing;
                     going.about.stopped_at = Some(now);
                     going.save();
+                    going.clear_tracks();
+                    self.shared.tell(going.seen());
                     self.shared.changed.notify_all();
                 }
                 _ => {}
@@ -540,6 +580,13 @@ impl Meetings {
     pub fn status(&self) -> Result<Option<Report>, String> {
         let id = self.shared.going.lock().unwrap().as_ref().map(|g| g.id);
         id.map(|id| self.report(id)).transpose()
+    }
+
+    /// Sends every change of the meeting, and every problem, to `tell` as an event, in the
+    /// order they happen. `tell` runs on the thread that makes the change, under the lock of the
+    /// meeting: it must not wait for anything. Set before `recover` and the first meeting.
+    pub fn tell_to(&self, tell: impl Fn(Event) + Send + Sync + 'static) {
+        self.shared.told.lock().unwrap().push(Box::new(tell));
     }
 
     /// Takes up, on a thread of its own, the meeting a daemon that died left going: the same
@@ -628,6 +675,7 @@ impl Meetings {
         let run = Arc::new(AtomicBool::new(recording));
         let going = Going {
             id,
+            title: left.title,
             status,
             about,
             folder,
@@ -637,10 +685,12 @@ impl Meetings {
             open: [0, 0],
             holes: Vec::new(),
             kept: left.audio_path,
+            problems: Vec::new(),
         };
         if going.folder.exists() {
             going.save();
         }
+        shared.tell(going.seen());
         *guard = Some(going);
         drop(guard);
         if recording {
@@ -672,24 +722,30 @@ impl Meetings {
             .meeting(id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("there is no meeting {id}"))?;
-        let behind = self
+        let (behind, problems) = self
             .shared
             .going
             .lock()
             .unwrap()
             .as_ref()
             .filter(|g| g.id == id)
-            .map_or(0, |g| {
-                g.waiting
+            .map_or((0, Vec::new()), |g| {
+                let behind = g
+                    .waiting
                     .iter()
                     .map(|w| match w.what {
                         What::Piece { samples, .. } => samples as u64,
                         _ => 0,
                     })
                     .sum::<u64>()
-                    + g.open.iter().sum::<u64>()
+                    + g.open.iter().sum::<u64>();
+                let problems = g.problems.iter().map(|(_, said)| said.clone()).collect();
+                (behind, problems)
             });
-        Ok(Report::of(&meeting, behind))
+        Ok(Report {
+            problems,
+            ..Report::of(&meeting, behind)
+        })
     }
 
     /// Records a track on its own thread, until its `run` is false. `origin` is the time, on
@@ -792,6 +848,9 @@ impl Meetings {
         // How the piece in front went so far.
         let mut failed = 0;
         let mut emptied = false;
+        // The pieces in a row the engine failed on twice.
+        let mut strikes = 0;
+        let this_meeting = |g: &Going| g.id == id;
         while let Some(piece) = self.next_piece(id) {
             // A dictation goes first.
             while *shared.dictation.lock().unwrap() != State::Idle && !self.dead() {
@@ -824,6 +883,11 @@ impl Meetings {
                                 eprintln!(
                                     "vocaline: the engine of meeting {id} could not start: {e}"
                                 );
+                                self.trouble(
+                                    Problem::Engine,
+                                    format!("the engine of meeting {id} could not start: {e}"),
+                                    this_meeting,
+                                );
                                 thread::sleep(RETRY);
                                 continue;
                             }
@@ -848,9 +912,20 @@ impl Meetings {
                                     "vocaline: the engine of meeting {id} failed twice on a \
                                      piece, it is missed: {e}"
                                 );
+                                strikes += 1;
+                                // One piece missed is not an error; piece after piece is.
+                                if strikes >= 2 {
+                                    self.trouble(
+                                        Problem::Engine,
+                                        format!("the engine of meeting {id} keeps failing: {e}"),
+                                        this_meeting,
+                                    );
+                                }
                                 missed(voice)
                             }
                             Ok(text) => {
+                                strikes = 0;
+                                self.relieved(Problem::Engine, this_meeting);
                                 let since_boot = shared.ports.clock.since_boot();
                                 if count_words(&text) == 0 && pcm.len() >= LONG_PIECE {
                                     if !fresh && since_boot >= engine.believe_empty_until {
@@ -925,8 +1000,12 @@ impl Meetings {
                 }
             }
         }
-        if let Err(e) = store.end_meeting(id, stopped_at, how) {
+        let ended = store.end_meeting(id, stopped_at, how);
+        if let Err(e) = &ended {
             eprintln!("vocaline: meeting {id} could not be ended: {e}");
+            shared.tell(Event::Error {
+                message: format!("meeting {id} could not be ended: {e}"),
+            });
         }
         match std::fs::remove_dir_all(&folder) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -934,8 +1013,41 @@ impl Meetings {
             }
             _ => {}
         }
+        if let Some(g) = going.as_mut().filter(|_| ended.is_ok()) {
+            g.status = if how == Ending::Cut {
+                Status::Cut
+            } else {
+                Status::Done
+            };
+            shared.tell(g.seen());
+        }
         *going = None;
         shared.changed.notify_all();
+    }
+
+    /// Tells a problem once, for as long as it lasts: `current` says it is still the going
+    /// meeting's, or the track's, that has it.
+    fn trouble(&self, problem: Problem, said: String, current: impl Fn(&Going) -> bool) {
+        let mut going = self.shared.going.lock().unwrap();
+        if let Some(g) = going.as_mut().filter(|g| current(g))
+            && g.raise(problem, said.clone())
+        {
+            self.shared.tell(Event::Error { message: said });
+        }
+    }
+
+    /// The problem is over: `status` no more says it.
+    fn relieved(&self, problem: Problem, current: impl Fn(&Going) -> bool) {
+        if let Some(g) = self
+            .shared
+            .going
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|g| current(g))
+        {
+            g.clear(problem);
+        }
     }
 
     /// The first piece waiting; none once the meeting is stopped and every piece written.
@@ -979,9 +1091,48 @@ impl Shared {
     fn store(&self) -> Result<Store, String> {
         Store::open(&self.places.store).map_err(|e| e.to_string())
     }
+
+    /// The one place where a change of the meeting, or a problem, is told: to whoever
+    /// `tell_to` gave. Called under the lock of the meeting, so the events come in the order of
+    /// the changes.
+    fn tell(&self, event: Event) {
+        for tell in &*self.told.lock().unwrap() {
+            tell(event.clone());
+        }
+    }
 }
 
 impl Going {
+    /// The meeting as the stream tells it: its number, title, status and start, never what is
+    /// said in it.
+    fn seen(&self) -> Event {
+        Event::Meeting {
+            meeting: Some(self.id),
+            title: (!self.title.is_empty()).then(|| self.title.clone()),
+            status: Some(self.status.as_str().into()),
+            started_at: Some(iso(self.about.started_at)),
+        }
+    }
+
+    /// Notes a problem; false if it is already there.
+    fn raise(&mut self, problem: Problem, said: String) -> bool {
+        if self.problems.iter().any(|(has, _)| *has == problem) {
+            return false;
+        }
+        self.problems.push((problem, said));
+        true
+    }
+
+    fn clear(&mut self, problem: Problem) {
+        self.problems.retain(|(has, _)| *has != problem);
+    }
+
+    /// A track that is not recorded cannot be lost.
+    fn clear_tracks(&mut self) {
+        self.problems
+            .retain(|(has, _)| !matches!(has, Problem::Track(_)));
+    }
+
     /// Puts `about` on the disk, whole or not at all.
     fn save(&self) {
         let json = serde_json::to_vec(&self.about).expect("about serialises");
@@ -1270,10 +1421,12 @@ impl Recorder {
         let mut told = false;
         let name = self.track.name();
         let tell = |told: &mut bool, what: String| {
-            if !std::mem::replace(told, true) {
+            (!std::mem::replace(told, true)).then(|| {
                 eprintln!("vocaline: the {name} track {what}");
-            }
+                format!("the {name} track {what}")
+            })
         };
+
         while self.run.load(Ordering::SeqCst) {
             if self.meetings.dead() {
                 return;
@@ -1282,10 +1435,10 @@ impl Recorder {
                 match self.microphone.open() {
                     Ok(open) => capture = Some(open),
                     Err(e) => {
-                        tell(
+                        self.lost(tell(
                             &mut told,
                             format!("cannot be opened, it is tried again: {e}"),
-                        );
+                        ));
                         thread::sleep(REOPEN);
                     }
                 }
@@ -1293,12 +1446,12 @@ impl Recorder {
             };
             let n = match open.read_timeout(&mut buf, STALL) {
                 Ok(0) => {
-                    tell(&mut told, "ended, it is opened again".into());
+                    self.lost(tell(&mut told, "ended, it is opened again".into()));
                     None
                 }
                 Ok(n) => Some(n),
                 Err(e) => {
-                    tell(&mut told, format!("stopped, it is opened again: {e}"));
+                    self.lost(tell(&mut told, format!("stopped, it is opened again: {e}")));
                     None
                 }
             };
@@ -1315,7 +1468,9 @@ impl Recorder {
             if !self.run.load(Ordering::SeqCst) {
                 break;
             }
-            told = false;
+            if std::mem::take(&mut told) {
+                self.found();
+            }
             let since_boot = self.meetings.shared.ports.clock.since_boot();
             self.hear(&mut buf[..n], since_boot);
         }
@@ -1327,6 +1482,25 @@ impl Recorder {
             g.recording -= 1;
         }
         shared.changed.notify_all();
+    }
+
+    /// Whether this thread is the one of the recording going on: not one of a pause that is over.
+    fn ours(&self) -> impl Fn(&Going) -> bool + use<> {
+        let run = Arc::clone(&self.run);
+        move |g| Arc::ptr_eq(&g.run, &run) && run.load(Ordering::SeqCst)
+    }
+
+    /// The track is lost: told once, until it is heard again.
+    fn lost(&self, said: Option<String>) {
+        if let Some(said) = said {
+            self.meetings
+                .trouble(Problem::Track(self.track), said, self.ours());
+        }
+    }
+
+    fn found(&self) {
+        self.meetings
+            .relieved(Problem::Track(self.track), self.ours());
     }
 
     fn hear(&mut self, chunk: &mut [i16], since_boot: i64) {

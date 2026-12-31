@@ -57,7 +57,7 @@ The answer to the `meeting` commands is one line too, the meeting as `vocaline m
 prints it, or an error:
 
 ```json
-{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false}
+{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"problems":[]}
 {"meeting":null}
 {"error":"meeting 12 is going on"}
 ```
@@ -69,8 +69,11 @@ start` answers `{"error":"meeting 12 is finishing: a new one can start once what
 written"}`. `title` is null when none was
 given; `last` is the number of the last turn written (0 before the first); `behind_s` the seconds
 of sound heard and not yet written; `keeps_sound` whether the whole sound stays on the disk once
-the text is written. `meeting start` asks nobody whether the people recorded were
-told: the command line does, before it sends it. A meeting changes nothing in the event stream.
+the text is written; `problems` what goes wrong at this moment, one sentence each (the engine
+does not start or fails piece after piece, a track is lost), empty when nothing does. `meeting
+start` asks nobody whether the people recorded were told: the command line does, before it
+sends it. What changes in a meeting is told in the event stream too (see "The meeting in the
+stream" below).
 
 `vocaline watch` prints the stream to its standard output, so a program can also read it from
 there.
@@ -95,13 +98,14 @@ One JSON object per line, UTF-8, `type` names the event.
 | `type` | Fields | Meaning |
 |---|---|---|
 | `hello` | `version` | the first line of every `watch`; the version of this format |
-| `state` | `state` | the daemon's state changed; the second line of every `watch` is the current state |
+| `state` | `state` | the daemon's state changed; the second line of every `watch` is the current state, the third the meeting (below) |
 | `level` | `rms` | loudness of the last 100 ms of microphone audio, 0 to 1, ten per second while listening |
 | `partial` | `utterance`, `text` | the phrase being spoken, as heard so far; the next partial of the same utterance replaces it |
 | `final` | `utterance`, `text` | the phrase, frozen at the pause; it replaces the partials of its utterance and closes it |
 | `silence` | | the engine heard no speech in its last step (one per step, every `partial_ms`) |
 | `fallback` | `reason` | the GPU had no memory left for the engine, which died: the whole dictation is decoded again on the CPU once it stops; `reason` is the engine's line that said so |
-| `error` | `message` | something went wrong (a model file is missing, the engine could not start or stopped, or stopped by itself, with its last lines of diagnostics, the statistics could not be written); the state follows |
+| `meeting` | `meeting`, `title`, `status`, `started_at` | the meeting being recorded changed, or there is none (every field is null); see below |
+| `error` | `message` | something went wrong (a model file is missing, the engine could not start or stopped, or stopped by itself, with its last lines of diagnostics, the statistics could not be written, or what a meeting needs to be written: see below); the state follows, for a dictation |
 
 The states:
 
@@ -111,6 +115,47 @@ The states:
 | `loading` | the microphone is open and its audio kept; the engine is loading the model |
 | `listening` | the engine is transcribing |
 | `stopping` | the microphone is closed; the engine finishes the open phrase |
+
+### The meeting in the stream
+
+A meeting (`vocaline meeting`, see the README) is recorded for an hour and has no window: the
+stream is how a desktop shows, all along, that one is being recorded. It is a `meeting` event, a
+new type, beside the dictation's: `state` and the version of the format are not changed by it,
+and a reader that does not know it ignores it, as it ignores any unknown type.
+
+```json
+{"type":"meeting","meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00"}
+{"type":"meeting","meeting":12,"title":"Planning","status":"paused","started_at":"2026-12-31T14:00:00+01:00"}
+{"type":"meeting","meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00"}
+{"type":"meeting","meeting":12,"title":"Planning","status":"finishing","started_at":"2026-12-31T14:00:00+01:00"}
+{"type":"meeting","meeting":12,"title":"Planning","status":"done","started_at":"2026-12-31T14:00:00+01:00"}
+{"type":"meeting","meeting":null,"title":null,"status":null,"started_at":null}
+```
+
+- One event for each change, never twice for the same one: `recording` when it starts (and
+  when `resume` hears it again), `paused`, `finishing` when it is stopped and what is left is
+  written, then `done`. A meeting cut (`cut`, see above) goes `finishing`, then `cut`. `title` is
+  null when none was given; `started_at` is the time the meeting began, as `meeting status`
+  gives it. Never a word of what is said.
+- After `done` or `cut` there is no meeting going on: a reader that connects then reads the
+  line with every field null.
+- A reader that connects in the middle is told the meeting at once, as it is told the state:
+  `hello`, `state`, then one `meeting` event, which holds the status the meeting is in, or null
+  fields when none is going on. A daemon that records no meeting sends no such line.
+- A meeting a daemon that died left going is taken up (or cut) as the daemon starts, on a
+  thread of its own: a reader that connects before it is done reads the line with null fields,
+  then the events of the take-up, `recording` (or `paused`, `finishing`), or `finishing` then
+  `cut`.
+- A dictation during a meeting keeps its own states, `loading` to `idle`, and says nothing of
+  the meeting; a meeting does not change them.
+- What goes wrong while a meeting is recorded, and that its user must know, is an `error` event:
+  the engine that does not start or fails again and again (two pieces in a row it failed twice
+  on; one piece missed is not told), a track that is lost (the microphone or the sound of the
+  computer cannot be opened, ended, or gave nothing for 5 s), a meeting that cannot be ended.
+  One event for a problem, however many times the daemon tries again (every 1 to 5 s); a problem
+  that is over and comes back is told again. `meeting status` holds the same in `problems` for
+  as long as it lasts, and no more once it is over. An `error` of a meeting is not followed by a
+  `state`.
 
 ### What a reader can rely on
 

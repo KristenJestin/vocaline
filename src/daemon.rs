@@ -135,6 +135,11 @@ enum Message {
     Command(Command, mpsc::Sender<Reply>),
     Watch(Box<dyn Write + Send>),
     Last(mpsc::Sender<Vec<String>>),
+    /// The daemon records meetings: a reader that connects is told the one going on, or that
+    /// there is none.
+    Meetings,
+    /// A change of the meeting, or one of its problems, from a thread of the meeting.
+    Told(Event),
     /// From the dictation numbered by the first field.
     Engine(u64, EngineEvent),
     CaptureEnded(u64, Option<String>),
@@ -178,8 +183,15 @@ impl Handle {
         Arc::clone(&self.state)
     }
 
-    /// The meetings the socket's `meeting …` commands go to.
+    /// The meetings the socket's `meeting …` commands go to, and whose changes and problems the
+    /// event stream tells. Called before the meetings take up what a daemon that died left.
     pub fn with_meetings(self, meetings: Meetings) -> Handle {
+        let messages = self.messages.clone();
+        // Sent, never waited for: a meeting's thread is not held back by a reader.
+        meetings.tell_to(move |event| {
+            let _ = messages.send(Message::Told(event));
+        });
+        let _ = self.messages.send(Message::Meetings);
         Handle {
             meetings: Some(meetings),
             ..self
@@ -262,6 +274,7 @@ pub fn spawn_recording(
         rules,
         rule: None,
         last: VecDeque::new(),
+        meeting: None,
         shown: 0,
         heard: None,
         cpu: None,
@@ -318,6 +331,9 @@ struct Core {
     rule: Option<Rule>,
     /// The last finals, as shown; in memory only, for `last`.
     last: VecDeque<String>,
+    /// The meeting going on as the stream last told it, `no_meeting` when there is none; none
+    /// while the daemon records no meeting. A reader that connects is told it after the state.
+    meeting: Option<Event>,
     /// How many of them the current dictation added.
     shown: usize,
     /// All the audio of the current dictation, once the microphone has closed: the engine may
@@ -352,13 +368,27 @@ impl Core {
             Message::Last(reply) => {
                 let _ = reply.send(self.last.iter().cloned().collect());
             }
-            Message::Watch(watcher) => self.bus.add(
-                watcher,
-                &[
+            Message::Meetings => {
+                self.meeting.get_or_insert_with(Event::no_meeting);
+            }
+            Message::Told(event) => {
+                if matches!(event, Event::Meeting { .. }) {
+                    self.meeting = Some(if event.ends_a_meeting() {
+                        Event::no_meeting()
+                    } else {
+                        event.clone()
+                    });
+                }
+                self.bus.publish(&event);
+            }
+            Message::Watch(watcher) => {
+                let mut first = vec![
                     Event::Hello { version: VERSION },
                     Event::State { state: self.state },
-                ],
-            ),
+                ];
+                first.extend(self.meeting.clone());
+                self.bus.add(watcher, &first);
+            }
             Message::Engine(dictation, event) if dictation == self.dictation => {
                 self.engine_event(event)
             }

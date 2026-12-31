@@ -40,6 +40,14 @@ pub enum Event {
     Fallback {
         reason: String,
     },
+    /// The meeting being recorded changed (see `docs/events.md`); every field is null when there
+    /// is none. Never a word of what is said.
+    Meeting {
+        meeting: Option<i64>,
+        title: Option<String>,
+        status: Option<String>,
+        started_at: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,6 +76,21 @@ impl Event {
         Event::Level {
             rms: (rms.clamp(0.0, 1.0) * 1000.0).round() / 1000.0,
         }
+    }
+
+    /// What a reader that connects is told when no meeting is going on.
+    pub fn no_meeting() -> Event {
+        Event::Meeting {
+            meeting: None,
+            title: None,
+            status: None,
+            started_at: None,
+        }
+    }
+
+    /// The meeting is over (`done` or `cut`): no meeting is going on after it.
+    pub fn ends_a_meeting(&self) -> bool {
+        matches!(self, Event::Meeting { status: Some(s), .. } if s == "done" || s == "cut")
     }
 
     pub fn to_line(&self) -> String {
@@ -120,6 +143,28 @@ mod tests {
                     reason: "cudaMalloc failed: out of memory".into(),
                 },
                 r#"{"type":"fallback","reason":"cudaMalloc failed: out of memory"}"#,
+            ),
+            (
+                Event::Meeting {
+                    meeting: Some(12),
+                    title: Some("Planning".into()),
+                    status: Some("recording".into()),
+                    started_at: Some("2026-12-31T14:00:00+01:00".into()),
+                },
+                r#"{"type":"meeting","meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00"}"#,
+            ),
+            (
+                Event::Meeting {
+                    meeting: Some(13),
+                    title: None,
+                    status: Some("paused".into()),
+                    started_at: Some("2026-12-31T15:00:00+01:00".into()),
+                },
+                r#"{"type":"meeting","meeting":13,"title":null,"status":"paused","started_at":"2026-12-31T15:00:00+01:00"}"#,
+            ),
+            (
+                Event::no_meeting(),
+                r#"{"type":"meeting","meeting":null,"title":null,"status":null,"started_at":null}"#,
             ),
         ];
         for (event, line) in cases {

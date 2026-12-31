@@ -318,8 +318,13 @@ fn human(report: &Report, shown: Shown, now: jiff::Timestamp) -> String {
             } else {
                 "erased once written"
             };
+            let problems: String = report
+                .problems
+                .iter()
+                .map(|problem| format!("\n  problem  {problem}"))
+                .collect();
             format!(
-                "{name}{since}\n  text     {} s behind\n  sound    {sound}",
+                "{name}{since}\n  text     {} s behind\n  sound    {sound}{problems}",
                 report.behind_s
             )
         }
