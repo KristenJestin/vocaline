@@ -35,6 +35,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      # The checkout belongs to the runner's user and this container is root: git refuses it
+      # otherwise, and tools/version.sh reads it.
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       # Before the hours of the build. Only a push to dev is refused: a pull request must stay
       # green the day after a release, when the base is not raised yet.
       - name: Refuse a base that is already released
@@ -110,7 +113,6 @@ jobs:
       - name: Check the package
         working-directory: packaging/arch
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           expected=$("$GITHUB_WORKSPACE/tools/version.sh" package)
           ls ./*.pkg.tar.zst
           test "$(ls ./*.pkg.tar.zst)" = "./$expected"
