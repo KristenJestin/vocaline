@@ -7,16 +7,24 @@ Work in progress: see the issues. Agents read `AGENTS.md`.
 
 ## Installing it (Arch Linux)
 
-CI builds the package: the `dev-latest` pre-release follows the integration branch, each `v*`
-release a version. A release from the tag `vX.Y.Z` is version `X.Y.Z` (the tag must match
-`Cargo.toml`); any other build is `X.Y.Z.rN.gHASH`, N commits after the last release tag
-(`0.0.0` before the first), so pacman sees a dev build as newer than the release it follows
-and older than the next one. `vocaline --version` prints the same string.
+CI builds the package. Every change that lands in `dev` publishes a beta of its own, a
+pre-release that is never replaced: `v0.2.0-beta.7`, with the package as its file. The `N` is
+the number of commits of `dev` since the last stable release: the same commit has the same
+number, a later one a higher number, and a number may be skipped when two changes land
+together. The ten latest betas are kept. A stable release is a tag `vX.Y.Z` on a commit of
+`dev`, whose package says `X.Y.Z` (the tag must match `Cargo.toml`). The package spells a beta
+`0.2.0beta7`, so pacman puts it after the release before it and before the one it leads to,
+and `vocaline --version` says the version and the commit: `vocaline 0.2.0-beta.7 (bd549b5)`.
+A build made by hand, outside the package, says `(built by hand)` in place of the commit.
 
 ```sh
-gh release download dev-latest -R KristenJestin/vocaline -p '*.pkg.tar.zst'   # or a v* tag
+gh release list -R KristenJestin/vocaline                                 # the betas and the releases
+gh release download v0.2.0-beta.7 -R KristenJestin/vocaline -p '*.pkg.tar.zst'
 sudo pacman -U vocaline-*.pkg.tar.zst
 ```
+
+To go back to a stable release, download its package the same way (`v0.1.2`, say, in place of
+`v0.2.0-beta.7`): a release older than the beta is a downgrade, which `pacman -U` allows.
 
 It installs `vocaline`, a systemd user unit, this documentation, and the engine under
 `/usr/lib/vocaline/crispasr`: [CrispASR](https://github.com/CrispStrobe/CrispASR) 0.8.61 (MIT),
