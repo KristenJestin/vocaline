@@ -48,15 +48,30 @@
 //!   believed for 10 minutes, so music does not start the engine again and again.
 //! - **A piece that cannot be put on the disk** (a full disk) is a turn `missed` of its voice.
 //!
+//! # What it tells
+//!
+//! Every change of the meeting (it starts, is paused, goes on, is stopped, is over, is taken up
+//! or cut) and every problem (the engine that does not start or fails piece after piece, a track
+//! that is lost) goes to `Shared::tell`, the one place, as an `Event` for whoever `tell_to` gave.
+//! It is called under the lock of the meeting, from the thread that makes the change: the events
+//! come in the order of the changes, and what is told to must not wait (the daemon sends them to
+//! its own thread). A problem is told once as long as it lasts, and is in `Report::problems`
+//! until it is over.
+//!
+//! Three events go to the programs of the session as well, with bugle (`announce`): the meeting
+//! started, its progress every `[meeting] every`, and its end. They are sent to a thread of
+//! their own, never waited for, and carry no word of what is said.
+//!
 //! # On the disk
 //!
 //! Everything a daemon started again needs to take a meeting up is in the store and in its
 //! folder, `$XDG_DATA_HOME/vocaline/meetings/<meeting>/`, private to its owner:
 //!
 //! - `meeting.json`: `{"meeting":12,"started_at":<ms>,"room":false,"boot":"<boot id>",
-//!   "paused_at":null,"stopped_at":null,"cut":false}`, written whole at the start and again when
+//!   "paused_at":null,"stopped_at":null,"cut":false,"every":"10m","announced":0}`, written whole at the start and again when
 //!   it is paused (`paused_at`: a pause has no sound to date it), resumed, stopped (`stopped_at`)
-//!   or cut (`cut`, and its last sound as `stopped_at`).
+//!   or cut (`cut`, and its last sound as `stopped_at`), and when its pace is changed (`every`) or
+//!   an event was sent (`announced`, the last turn told).
 //! - `alive`: the time, rewritten every second while the meeting goes on, not synced.
 //! - `mic/` and `computer/`, one per track.
 //! - in each, `<ms>.open`: the piece being recorded, as it grows; `<ms>.pcm`: a closed piece, not
@@ -78,19 +93,21 @@
 //! the lengths in their header are written when the meeting is over. The folder is the meeting's
 //! `audio_path`.
 
+mod announce;
 mod cut;
 mod echo;
 mod helper;
 mod server;
 mod voices;
 
+pub use announce::{Every, System};
 pub use echo::{Cancel, Canceller};
 pub use helper::{HelperEcho, HelperVoices, run_helper};
 pub use server::{CrispServer, Heard, Server, Transcriber};
 pub use voices::{Diarizer, Session};
 
 use crate::audio::{Capture, Microphone, SAMPLE_RATE};
-use crate::events::State;
+use crate::events::{Event, State};
 use crate::meeting_store::{Ending, Kind, NewTurn, Status, Store};
 use crate::phrases::Fillers;
 use crate::stats::count_words;
@@ -103,7 +120,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -246,6 +263,13 @@ pub struct Report {
     /// Why the voices are not told apart now; none while they are, or when nothing tells.
     #[serde(default)]
     pub voices_off: Option<String>,
+    /// What goes wrong at this moment, one sentence each: the engine does not start, a track is
+    /// lost. Empty once it is over.
+    #[serde(default)]
+    pub problems: Vec<String>,
+    /// How often the progress of the meeting is announced; none for one that is not going on.
+    #[serde(default)]
+    pub every: Option<Every>,
 }
 
 /// The time of `ms` where the machine is, with its offset.
@@ -276,6 +300,8 @@ impl Report {
             behind_s: (behind + u64::from(SAMPLE_RATE) / 2) / u64::from(SAMPLE_RATE),
             keeps_sound: meeting.audio_path.is_some(),
             voices_off,
+            problems: Vec::new(),
+            every: None,
         }
     }
 }
@@ -301,10 +327,26 @@ struct Shared {
     far: Mutex<echo::Far>,
     /// Told when more of it is known.
     played: Condvar,
+    /// Where the changes of the meeting and its problems are told, as events (`tell_to`).
+    told: Mutex<Vec<Teller>>,
+    /// What announces the meetings with bugle, once `announce_with` gave it.
+    heralding: OnceLock<announce::Heralding>,
+}
+
+/// Who is told what the meeting does (`Meetings::tell_to`).
+type Teller = Box<dyn Fn(Event) + Send + Sync>;
+
+/// What can go wrong while a meeting is recorded, told once as long as it lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Problem {
+    /// The engine does not start, or fails piece after piece.
+    Engine,
+    Track(Track),
 }
 
 struct Going {
     id: i64,
+    title: String,
     status: Status,
     /// What `meeting.json` says.
     about: About,
@@ -326,6 +368,10 @@ struct Going {
     held: i64,
     /// Why the voices are not told apart now.
     voices_off: Option<String>,
+    /// What goes wrong now, each with the sentence that told it.
+    problems: Vec<(Problem, String)>,
+    /// How its progress is announced.
+    pace: announce::Pace,
 }
 
 /// `meeting.json`: what the store does not say and a daemon started again needs.
@@ -346,6 +392,12 @@ struct About {
     /// It ends `cut`, not `done`.
     #[serde(default)]
     cut: bool,
+    /// The pace of its progress, once it was given one: it holds if the daemon dies.
+    #[serde(default)]
+    every: Option<Every>,
+    /// The last turn an event was sent for, written once the event was sent.
+    #[serde(default)]
+    announced: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -374,6 +426,8 @@ struct StartAsk {
     title: String,
     #[serde(default)]
     room: bool,
+    #[serde(default)]
+    every: Option<Every>,
 }
 
 impl Meetings {
@@ -394,6 +448,8 @@ impl Meetings {
                 dead: AtomicBool::new(false),
                 far: Mutex::new(echo::Far::default()),
                 played: Condvar::new(),
+                told: Mutex::new(Vec::new()),
+                heralding: OnceLock::new(),
             }),
         }
     }
@@ -405,12 +461,16 @@ impl Meetings {
             ("start", ask) => {
                 serde_json::from_str::<StartAsk>(if ask.is_empty() { "{}" } else { ask })
                     .map_err(|e| format!("meeting start: {e}"))
-                    .and_then(|ask| self.start(&ask.title, ask.room))
+                    .and_then(|ask| self.start_paced(&ask.title, ask.room, ask.every))
                     .map(Some)
             }
             ("pause", "") => self.pause().map(Some),
             ("resume", "") => self.resume().map(Some),
             ("stop", "") => self.stop().map(Some),
+            ("every", pace) => pace
+                .parse::<Every>()
+                .and_then(|every| self.every(every))
+                .map(Some),
             ("status", "") => self.status(),
             _ => Err(format!("unknown command: meeting {command}")),
         };
@@ -421,7 +481,19 @@ impl Meetings {
         }
     }
 
+    /// A meeting that tells its progress as the daemon does.
+    #[cfg(test)]
     pub fn start(&self, title: &str, room: bool) -> Result<Report, String> {
+        self.start_paced(title, room, None)
+    }
+
+    /// Starts a meeting that tells its progress `every`; none: as the daemon does.
+    pub fn start_paced(
+        &self,
+        title: &str,
+        room: bool,
+        every: Option<Every>,
+    ) -> Result<Report, String> {
         let shared = &self.shared;
         let mut going = shared.going.lock().unwrap();
         if let Some(going) = &*going {
@@ -446,6 +518,7 @@ impl Meetings {
             .map_err(|e| format!("the sound of the computer could not be recorded: {e}"))?;
         let clock = &shared.ports.clock;
         let (now, since_boot) = (clock.now(), clock.since_boot());
+        let pace = shared.pace(every, 0, now);
         let id = store
             .start_meeting(title.trim(), now)
             .map_err(|e| e.to_string())?;
@@ -457,6 +530,8 @@ impl Meetings {
             paused_at: None,
             stopped_at: None,
             cut: false,
+            every: Some(pace.every()),
+            announced: 0,
         };
         let folder = shared.places.sound.join(id.to_string());
         let kept = shared
@@ -488,6 +563,7 @@ impl Meetings {
         let run = Arc::new(AtomicBool::new(true));
         *going = Some(Going {
             id,
+            title: title.trim().to_string(),
             status: Status::Recording,
             about,
             folder,
@@ -499,11 +575,16 @@ impl Meetings {
             kept,
             held: 0,
             voices_off: None,
+            problems: Vec::new(),
+            pace,
         });
+        shared.tell(going.as_ref().expect("made above").seen());
+        shared.announce_started(going.as_ref().expect("made above"));
         drop(going);
         self.record(Track::Mic, Some(mic), &run, (now, since_boot));
         self.record(Track::Computer, Some(computer), &run, (now, since_boot));
         self.beat(id);
+        self.pace(id);
         let this = self.clone();
         thread::spawn(move || this.decode(id));
         self.report(id)
@@ -524,6 +605,8 @@ impl Meetings {
                     // On the disk: a pause has no sound to date it after a crash.
                     going.about.paused_at = Some(self.shared.ports.clock.now());
                     going.save();
+                    going.clear_tracks();
+                    self.shared.tell(going.seen());
                 }
                 Status::Paused => {}
                 _ => return Err(format!("meeting {} is finishing", going.id)),
@@ -567,6 +650,8 @@ impl Meetings {
         going.run = Arc::clone(&run);
         going.status = Status::Recording;
         going.recording += 2;
+        going.pace.resumed(now);
+        shared.tell(going.seen());
         drop(guard);
         self.record(Track::Mic, Some(mic), &run, (now, since_boot));
         self.record(Track::Computer, Some(computer), &run, (now, since_boot));
@@ -589,6 +674,8 @@ impl Meetings {
                     going.status = Status::Finishing;
                     going.about.stopped_at = Some(now);
                     going.save();
+                    going.clear_tracks();
+                    self.shared.tell(going.seen());
                     self.shared.changed.notify_all();
                 }
                 _ => {}
@@ -602,6 +689,13 @@ impl Meetings {
     pub fn status(&self) -> Result<Option<Report>, String> {
         let id = self.shared.going.lock().unwrap().as_ref().map(|g| g.id);
         id.map(|id| self.report(id)).transpose()
+    }
+
+    /// Sends every change of the meeting, and every problem, to `tell` as an event, in the
+    /// order they happen. `tell` runs on the thread that makes the change, under the lock of the
+    /// meeting: it must not wait for anything. Set before `recover` and the first meeting.
+    pub fn tell_to(&self, tell: impl Fn(Event) + Send + Sync + 'static) {
+        self.shared.told.lock().unwrap().push(Box::new(tell));
     }
 
     /// Takes up, on a thread of its own, the meeting a daemon that died left going: the same
@@ -647,6 +741,8 @@ impl Meetings {
             paused_at: None,
             stopped_at: None,
             cut: false,
+            every: None,
+            announced: 0,
         });
         // The last sound: a pause or a stop has none after it.
         let last_sound = match left.status {
@@ -687,8 +783,10 @@ impl Meetings {
                 .map_err(|e| e.to_string())?;
         }
         let run = Arc::new(AtomicBool::new(recording));
+        let pace = shared.pace(about.every, about.announced, now);
         let going = Going {
             id,
+            title: left.title,
             status,
             about,
             folder,
@@ -700,10 +798,13 @@ impl Meetings {
             kept: left.audio_path,
             held: 0,
             voices_off: None,
+            problems: Vec::new(),
+            pace,
         };
         if going.folder.exists() {
             going.save();
         }
+        shared.tell(going.seen());
         *guard = Some(going);
         drop(guard);
         if recording {
@@ -712,6 +813,7 @@ impl Meetings {
             self.record(Track::Computer, None, &run, (now, since_boot));
         }
         self.beat(id);
+        self.pace(id);
         let this = self.clone();
         thread::spawn(move || this.decode(id));
         Ok(())
@@ -735,14 +837,14 @@ impl Meetings {
             .meeting(id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("there is no meeting {id}"))?;
-        let (behind, voices_off) = self
+        let (behind, voices_off, problems, every) = self
             .shared
             .going
             .lock()
             .unwrap()
             .as_ref()
             .filter(|g| g.id == id)
-            .map_or((0, None), |g| {
+            .map_or((0, None, Vec::new(), None), |g| {
                 let behind = g
                     .waiting
                     .iter()
@@ -752,9 +854,14 @@ impl Meetings {
                     })
                     .sum::<u64>()
                     + g.open.iter().sum::<u64>();
-                (behind, g.voices_off.clone())
+                let problems = g.problems.iter().map(|(_, said)| said.clone()).collect();
+                (behind, g.voices_off.clone(), problems, Some(g.pace.every()))
             });
-        Ok(Report::of(&meeting, behind, voices_off))
+        Ok(Report {
+            problems,
+            every,
+            ..Report::of(&meeting, behind, voices_off)
+        })
     }
 
     /// Records a track on its own thread, until its `run` is false. `origin` is the time, on
@@ -874,6 +981,9 @@ impl Meetings {
         let mut emptied = false;
         // Its turns, once known: a write that failed is tried again with them.
         let mut ready: Option<Vec<NewTurn>> = None;
+        // The pieces in a row the engine failed on twice.
+        let mut strikes = 0;
+        let this_meeting = |g: &Going| g.id == id;
         while let Some(piece) = self.next_piece(id) {
             let clock = &shared.ports.clock;
             let began = clock.since_boot();
@@ -928,6 +1038,11 @@ impl Meetings {
                                 eprintln!(
                                     "vocaline: the engine of meeting {id} could not start: {e}"
                                 );
+                                self.trouble(
+                                    Problem::Engine,
+                                    format!("the engine of meeting {id} could not start: {e}"),
+                                    this_meeting,
+                                );
                                 thread::sleep(RETRY);
                                 self.hold(id, clock.since_boot() - asked);
                                 continue;
@@ -954,9 +1069,20 @@ impl Meetings {
                                     "vocaline: the engine of meeting {id} failed twice on a \
                                      piece, it is missed: {e}"
                                 );
+                                strikes += 1;
+                                // One piece missed is not an error; piece after piece is.
+                                if strikes >= 2 {
+                                    self.trouble(
+                                        Problem::Engine,
+                                        format!("the engine of meeting {id} keeps failing: {e}"),
+                                        this_meeting,
+                                    );
+                                }
                                 vec![missed(voice)]
                             }
                             Ok(heard) => {
+                                strikes = 0;
+                                self.relieved(Problem::Engine, this_meeting);
                                 let since_boot = clock.since_boot();
                                 if count_words(&heard.text) == 0 && pcm.len() >= LONG_PIECE {
                                     if !fresh && since_boot >= engine.believe_empty_until {
@@ -1064,8 +1190,12 @@ impl Meetings {
                 }
             }
         }
-        if let Err(e) = store.end_meeting(id, stopped_at, how) {
+        let ended = store.end_meeting(id, stopped_at, how);
+        if let Err(e) = &ended {
             eprintln!("vocaline: meeting {id} could not be ended: {e}");
+            shared.tell(Event::Error {
+                message: format!("meeting {id} could not be ended: {e}"),
+            });
         }
         match std::fs::remove_dir_all(&folder) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -1073,8 +1203,42 @@ impl Meetings {
             }
             _ => {}
         }
+        if let Some(g) = going.as_mut().filter(|_| ended.is_ok()) {
+            g.status = if how == Ending::Cut {
+                Status::Cut
+            } else {
+                Status::Done
+            };
+            shared.tell(g.seen());
+            self.announce_ended(&store, id, how == Ending::Cut);
+        }
         *going = None;
         shared.changed.notify_all();
+    }
+
+    /// Tells a problem once, for as long as it lasts: `current` says it is still the going
+    /// meeting's, or the track's, that has it.
+    fn trouble(&self, problem: Problem, said: String, current: impl Fn(&Going) -> bool) {
+        let mut going = self.shared.going.lock().unwrap();
+        if let Some(g) = going.as_mut().filter(|g| current(g))
+            && g.raise(problem, said.clone())
+        {
+            self.shared.tell(Event::Error { message: said });
+        }
+    }
+
+    /// The problem is over: `status` no more says it.
+    fn relieved(&self, problem: Problem, current: impl Fn(&Going) -> bool) {
+        if let Some(g) = self
+            .shared
+            .going
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|g| current(g))
+        {
+            g.clear(problem);
+        }
     }
 
     /// The first piece waiting; none once the meeting is stopped and every piece written.
@@ -1150,9 +1314,48 @@ impl Shared {
     fn store(&self) -> Result<Store, String> {
         Store::open(&self.places.store).map_err(|e| e.to_string())
     }
+
+    /// The one place where a change of the meeting, or a problem, is told: to whoever
+    /// `tell_to` gave. Called under the lock of the meeting, so the events come in the order of
+    /// the changes.
+    fn tell(&self, event: Event) {
+        for tell in &*self.told.lock().unwrap() {
+            tell(event.clone());
+        }
+    }
 }
 
 impl Going {
+    /// The meeting as the stream tells it: its number, title, status and start, never what is
+    /// said in it.
+    fn seen(&self) -> Event {
+        Event::Meeting {
+            meeting: Some(self.id),
+            title: (!self.title.is_empty()).then(|| self.title.clone()),
+            status: Some(self.status.as_str().into()),
+            started_at: Some(iso(self.about.started_at)),
+        }
+    }
+
+    /// Notes a problem; false if it is already there.
+    fn raise(&mut self, problem: Problem, said: String) -> bool {
+        if self.problems.iter().any(|(has, _)| *has == problem) {
+            return false;
+        }
+        self.problems.push((problem, said));
+        true
+    }
+
+    fn clear(&mut self, problem: Problem) {
+        self.problems.retain(|(has, _)| *has != problem);
+    }
+
+    /// A track that is not recorded cannot be lost.
+    fn clear_tracks(&mut self) {
+        self.problems
+            .retain(|(has, _)| !matches!(has, Problem::Track(_)));
+    }
+
     /// Puts `about` on the disk, whole or not at all.
     fn save(&self) {
         let json = serde_json::to_vec(&self.about).expect("about serialises");
@@ -1485,10 +1688,12 @@ impl Recorder {
         let mut told = false;
         let name = self.track.name();
         let tell = |told: &mut bool, what: String| {
-            if !std::mem::replace(told, true) {
+            (!std::mem::replace(told, true)).then(|| {
                 eprintln!("vocaline: the {name} track {what}");
-            }
+                format!("the {name} track {what}")
+            })
         };
+
         while self.run.load(Ordering::SeqCst) {
             if self.meetings.dead() {
                 return;
@@ -1497,10 +1702,10 @@ impl Recorder {
                 match self.microphone.open() {
                     Ok(open) => capture = Some(open),
                     Err(e) => {
-                        tell(
+                        self.lost(tell(
                             &mut told,
                             format!("cannot be opened, it is tried again: {e}"),
-                        );
+                        ));
                         thread::sleep(REOPEN);
                     }
                 }
@@ -1508,12 +1713,12 @@ impl Recorder {
             };
             let n = match open.read_timeout(&mut buf, STALL) {
                 Ok(0) => {
-                    tell(&mut told, "ended, it is opened again".into());
+                    self.lost(tell(&mut told, "ended, it is opened again".into()));
                     None
                 }
                 Ok(n) => Some(n),
                 Err(e) => {
-                    tell(&mut told, format!("stopped, it is opened again: {e}"));
+                    self.lost(tell(&mut told, format!("stopped, it is opened again: {e}")));
                     None
                 }
             };
@@ -1530,7 +1735,9 @@ impl Recorder {
             if !self.run.load(Ordering::SeqCst) {
                 break;
             }
-            told = false;
+            if std::mem::take(&mut told) {
+                self.found();
+            }
             let since_boot = self.meetings.shared.ports.clock.since_boot();
             self.hear(&mut buf[..n], since_boot);
         }
@@ -1542,6 +1749,25 @@ impl Recorder {
             g.recording -= 1;
         }
         shared.changed.notify_all();
+    }
+
+    /// Whether this thread is the one of the recording going on: not one of a pause that is over.
+    fn ours(&self) -> impl Fn(&Going) -> bool + use<> {
+        let run = Arc::clone(&self.run);
+        move |g| Arc::ptr_eq(&g.run, &run) && run.load(Ordering::SeqCst)
+    }
+
+    /// The track is lost: told once, until it is heard again.
+    fn lost(&self, said: Option<String>) {
+        if let Some(said) = said {
+            self.meetings
+                .trouble(Problem::Track(self.track), said, self.ours());
+        }
+    }
+
+    fn found(&self) {
+        self.meetings
+            .relieved(Problem::Track(self.track), self.ours());
     }
 
     fn hear(&mut self, chunk: &mut [i16], since_boot: i64) {

@@ -1,5 +1,6 @@
 //! What differs between machines: the engine binary, the model, the backend, the cadence.
 
+use crate::meeting::Every;
 use crate::phrases::DEFAULT_FILLERS;
 use crate::rules::{self, Rule};
 use serde::Deserialize;
@@ -135,6 +136,9 @@ pub struct MeetingConfig {
     /// Keep the whole sound of each meeting beside the text; off, nothing of the sound is left
     /// once a meeting is written.
     pub keep_audio: bool,
+    /// How often the progress of a meeting is announced to the programs that listen
+    /// (docs/events.md): whole minutes from `1m` to `60m`, or `never`.
+    pub every: Every,
 }
 
 impl Default for MeetingConfig {
@@ -144,6 +148,7 @@ impl Default for MeetingConfig {
         MeetingConfig {
             backend: Backend::Cpu,
             keep_audio: false,
+            every: Every::DEFAULT,
         }
     }
 }
@@ -325,6 +330,23 @@ mod tests {
         );
         let config = Config::parse("[meeting]\nbackend = \"cuda\"", &dirs()).unwrap();
         assert_eq!(config.meeting.backend, Backend::Cuda);
+    }
+
+    #[test]
+    fn the_progress_of_a_meeting_is_announced_every_ten_minutes_unless_the_file_says_otherwise() {
+        let every = |text: &str| Config::parse(text, &dirs()).map(|c| c.meeting.every);
+        assert_eq!(every(""), Ok(Every::Minutes(10)));
+        assert_eq!(every("[meeting]\nevery = \"1m\""), Ok(Every::Minutes(1)));
+        assert_eq!(every("[meeting]\nevery = \"60m\""), Ok(Every::Minutes(60)));
+        assert_eq!(every("[meeting]\nevery = \"never\""), Ok(Every::Never));
+        // What is not a pace is refused with the values that are.
+        for wrong in ["0m", "61m", "10", "often", "", "1.5m", "-5m"] {
+            let refused = every(&format!("[meeting]\nevery = \"{wrong}\"")).unwrap_err();
+            assert!(
+                refused.contains("1m to 60m, or never"),
+                "{wrong}: {refused}"
+            );
+        }
     }
 
     #[test]

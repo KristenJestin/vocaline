@@ -175,8 +175,12 @@ fn run_daemon(
         fillers,
         daemon.state(),
     );
+    // A meeting announces itself to whoever listens on the session bus: a dictation does not.
+    meetings.announce_with(Arc::new(meeting::System), config.meeting.every);
+    // The stream is wired to the meetings first: what recovery tells is not lost.
+    let daemon = daemon.with_meetings(meetings.clone());
     // On a thread of its own: the socket answers at once, and a dictation is not delayed.
     meetings.recover();
-    daemon::serve(listener, daemon.with_meetings(meetings));
+    daemon::serve(listener, daemon);
     Ok(())
 }
