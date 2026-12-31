@@ -134,6 +134,18 @@ git config core.hooksPath .githooks     # once per clone: the commit-msg and pre
   squash appends ` (#<n>)`, and that suffix counts in the 72 characters: the title is checked
   with it. The description is written in the first person as the maintainer and ends with `Closes #<n>`.
 
+## Releases
+
+- The version of `Cargo.toml` is the **base** of the next release, raised by hand once a release
+  is out. Every push to `dev` publishes a beta of its own, `v<base>-beta.<N>`, never replaced;
+  `N` counts the commits of `dev` since the last stable tag, first parents only
+  (`tools/version.sh`, which the package and the workflow both call). A push to `dev` is refused
+  while the tag `v<base>` exists: raise the version. A pull request is not.
+- A stable release is a tag `vX.Y.Z` the maintainer puts on a commit of `dev`, and `X.Y.Z` is
+  the version of `Cargo.toml`; the workflow publishes it. An agent never creates a release or a
+  tag.
+- The ten latest betas are kept (`tools/prune-betas.sh`); a stable release is never deleted.
+
 ## Security and privacy
 
 - Nothing private goes into the repository, an issue, a pull request or a commit: no personal
