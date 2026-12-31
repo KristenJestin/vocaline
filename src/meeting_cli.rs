@@ -5,6 +5,7 @@
 
 use crate::config::Dirs;
 use crate::meeting::Report;
+use crate::meeting_read;
 use crate::meeting_store::Store;
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
@@ -42,11 +43,16 @@ pub enum Order {
     Status {
         json: bool,
     },
+    /// `list`, `read`, `export`, `name` and `delete`: they read the store, not the daemon.
+    Reading(meeting_read::Order),
 }
 
 /// The words after `meeting`.
 pub fn parse(words: &[&str]) -> Result<Order, String> {
     let (verb, mut rest) = words.split_first().ok_or("meeting: expected a command")?;
+    if matches!(*verb, "list" | "read" | "export" | "name" | "delete") {
+        return meeting_read::parse(verb, rest).map(Order::Reading);
+    }
     let mut title = String::new();
     let (mut room, mut yes, mut json, mut wait) = (false, false, false, false);
     while let Some((word, after)) = rest.split_first() {
@@ -114,6 +120,7 @@ impl Service for Systemd {
 pub fn run(order: Order, dirs: &Dirs, out: &mut impl Write) -> Result<(), String> {
     let socket = dirs.socket();
     match order {
+        Order::Reading(order) => meeting_read::run(order, dirs, out),
         Order::Start {
             title,
             room,
@@ -314,7 +321,7 @@ fn human(report: &Report, shown: Shown, now: jiff::Timestamp) -> String {
     }
 }
 
-fn lasted(seconds: i64) -> String {
+pub fn lasted(seconds: i64) -> String {
     match seconds {
         ..60 => format!("{seconds} s"),
         60..3600 => format!("{} min", seconds / 60),
