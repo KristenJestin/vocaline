@@ -455,6 +455,10 @@ impl Desk {
                 .unwrap()
                 .is_some_and(|m| !m.status.is_going())
         });
+        // The store says it first: the folder of the sound goes just after, under the same lock.
+        wait_until("the meeting to be let go", || {
+            self.meetings.status().unwrap().is_none()
+        });
     }
 
     fn sound(&self, id: i64) -> PathBuf {
