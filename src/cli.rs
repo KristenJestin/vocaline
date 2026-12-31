@@ -7,12 +7,25 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-/// The package passes its own version, which names the commit it was built from
-/// (`0.1.0.r3.g1a2b3c4`); a plain `cargo build` says the one of Cargo.toml.
+/// The package passes its own version (`0.2.0-beta.7`, from `tools/version.sh`); a plain
+/// `cargo build` says the one of Cargo.toml.
 pub const VERSION: &str = match option_env!("VOCALINE_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
 };
+
+/// What `--version` prints: the version and the commit the package was built from, or the
+/// admission that nobody packaged this build (a `cargo build` knows no commit).
+pub fn version_line() -> String {
+    describe(VERSION, option_env!("VOCALINE_COMMIT"))
+}
+
+fn describe(version: &str, commit: Option<&str>) -> String {
+    match commit {
+        Some(commit) => format!("vocaline {version} ({commit})"),
+        None => format!("vocaline {version} (built by hand)"),
+    }
+}
 
 pub const USAGE: &str = "\
 usage: vocaline <command>
@@ -68,7 +81,7 @@ usage: vocaline <command>
   meeting delete <n>           delete a meeting that is over: its text, its voices, its sound
   setup                        download the model and the VAD model the configuration names,
                                if they are missing; their size is shown first
-  --version                    print the version, which names the commit it was built from";
+  --version                    print the version and the commit it was built from";
 
 #[derive(Debug, PartialEq)]
 pub enum Cli {
@@ -304,6 +317,19 @@ mod tests {
         );
         assert!(Cli::parse(&args(&["stats", "--xml"])).is_err());
         assert!(Cli::parse(&args(&["stats", "--json", "now"])).is_err());
+    }
+
+    #[test]
+    fn the_version_of_a_package_names_its_commit() {
+        assert_eq!(
+            describe("0.2.0-beta.7", Some("bd549b5")),
+            "vocaline 0.2.0-beta.7 (bd549b5)"
+        );
+    }
+
+    #[test]
+    fn the_version_of_a_build_made_by_hand_says_so() {
+        assert_eq!(describe("0.2.0", None), "vocaline 0.2.0 (built by hand)");
     }
 
     #[test]
