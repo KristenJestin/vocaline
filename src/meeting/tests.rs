@@ -1109,6 +1109,40 @@ fn a_missing_model_makes_no_meeting() {
 }
 
 #[test]
+fn stop_and_status_never_mix_what_a_meeting_was_with_what_it_became() {
+    // Nothing was said: the meeting is over the moment it is stopped, while the answer is made.
+    let desk = desk(
+        "coherent",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    for _ in 0..20 {
+        let id = desk.meetings.start("", false).unwrap().meeting;
+        let watcher = {
+            let meetings = desk.meetings.clone();
+            thread::spawn(move || {
+                let mut seen = Vec::new();
+                while let Some(report) = meetings.status().unwrap() {
+                    seen.push((report.status.to_string(), report.every));
+                    // The daemon is asked now and then, not in a loop that keeps the lock.
+                    thread::sleep(Duration::from_micros(200));
+                }
+                seen
+            })
+        };
+        let stopped = desk.meetings.stop().unwrap();
+        assert_eq!(stopped.status, "finishing");
+        assert_eq!(stopped.every, Some(Every::Never));
+        for (status, every) in watcher.join().unwrap() {
+            assert_ne!(status, "done");
+            assert_eq!(every, Some(Every::Never), "{status}");
+        }
+        desk.wait_done(id);
+    }
+}
+
+#[test]
 fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
     let desk = desk(
         "json",
