@@ -150,16 +150,22 @@ fn run_daemon(
             mic,
             computer,
             transcriber,
-            clock: Arc::new(meeting::now_ms),
+            clock: Arc::new(meeting::SystemClock),
         },
         meeting::Places {
             store: dirs.meetings_file(),
             sound: dirs.meetings_sound(),
             vocabulary: dirs.vocabulary_file(),
+            kept_audio: config
+                .meeting
+                .keep_audio
+                .then(|| dirs.meetings_kept_audio()),
         },
         fillers,
         daemon.state(),
     );
+    // On a thread of its own: the socket answers at once, and a dictation is not delayed.
+    meetings.recover();
     daemon::serve(listener, daemon.with_meetings(meetings));
     Ok(())
 }
