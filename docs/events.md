@@ -25,6 +25,11 @@ writes one command on one line, and reads the answer.
 | `status` | the current state |
 | `watch` | the event stream, until the client hangs up |
 | `last` | the last final phrases of this session (at most 20, oldest first), kept in memory only |
+| `meeting start {"title":"…","room":false}` | starts recording a meeting (both fields optional); answers the meeting |
+| `meeting pause` | stops hearing the meeting until `meeting resume`; answers the meeting |
+| `meeting resume` | hears it again; the pause becomes a turn of kind `pause` |
+| `meeting stop` | stops recording; what is left is written after; answers the meeting, `finishing` |
+| `meeting status` | the meeting going on, or `{"meeting":null}` |
 
 `press` and `release` are for one key bound to both (hold to talk, or tap to start and tap to
 stop). A `release` with no `press` before it, or after a `press` that stopped the dictation, does
@@ -47,6 +52,21 @@ The answer to `last` is one line too, with the phrases as they were shown (after
 ```json
 {"phrases":["Bonjour.","Ça va ?"]}
 ```
+
+The answer to the `meeting` commands is one line too, the meeting as `vocaline meeting … --json`
+prints it, or an error:
+
+```json
+{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6}
+{"meeting":null}
+{"error":"meeting 12 is going on"}
+```
+
+`status` is `recording`, `paused` or `finishing` (stopped, the rest being written); a meeting
+that is over is no longer the daemon's, it is read from the store. `title` is null when none was
+given; `last` is the number of the last turn written (0 before the first); `behind_s` the seconds
+of sound heard and not yet written. `meeting start` asks nobody whether the people recorded were
+told: the command line does, before it sends it. A meeting changes nothing in the event stream.
 
 `vocaline watch` prints the stream to its standard output, so a program can also read it from
 there.

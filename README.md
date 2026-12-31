@@ -131,6 +131,9 @@ pause = false                                 # true: the players that are playi
 
 [text]
 filler_words = ["euh", "heu", "euhm", "hum", "hmm", "mmh", "uh", "um", "mm"]  # dropped from every phrase; []: off
+
+[meeting]
+backend = "cpu"                               # where a meeting is decoded (see "Meetings"); the model is the one of [engine]
 ```
 
 With `pause = true`, only the players Vocaline paused play again, and only if they are still paused.
@@ -320,6 +323,81 @@ Vocaline et tout.` No model is involved and it costs nothing.
   phrase, the final phrase and the pasted text hold the same words. `mm` is in the list because
   the model writes it for a hum; right after a number (`5 mm`, `2,5 mm`) a filler word is a
   unit, not a hesitation, and is kept.
+
+## Meetings
+
+`vocaline meeting` listens for an hour instead of a phrase, and writes down what is said as it
+goes. Two tracks are recorded: the microphone (`Me`) and the sound of the computer (the other side
+of a call, one voice for now).
+
+```sh
+vocaline meeting start --title "Planning"   # gives its number and ends at once
+vocaline meeting status                     # how long, and how far behind the text is
+vocaline meeting pause                      # nothing is heard until resume; the pause is in the meeting
+vocaline meeting resume
+vocaline meeting stop                       # answers at once; what is left is written after
+vocaline meeting stop --wait                # answers once everything is written
+```
+
+```
+$ vocaline meeting start --title "Planning"
+Everyone in this meeting must be told that it is recorded.
+Have you told them? This is asked only once. [y/N] y
+recording 12 "Planning"
+
+$ vocaline meeting status
+recording 12 "Planning" for 42 min, since 14:00
+  text     6 s behind
+  sound    erased once written
+
+$ vocaline meeting stop
+finishing 12 "Planning": 9 s left to write
+```
+
+**Everyone recorded must be told.** In a terminal, the first `start` asks, and never again once
+the answer is yes. A program (a script, an agent) has no terminal: it adds `--yes`, every time,
+once everyone has been told; without it the meeting is refused at once and nothing is read from
+its input. With `--room`, several people are around the microphone: none of them is `Me`.
+
+`start`, `stop` and `status` take `--json`, and then print one object, times in
+ISO 8601 with their offset; `last` is the number of the last turn written, `behind_s` the seconds
+of sound heard and not yet written; with no meeting going on, `status` prints `{"meeting":null}`:
+
+```json
+{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6}
+```
+
+An error is one sentence on the error output and an exit code that is not 0. Only one meeting
+goes on at a time; a microphone that cannot be opened makes none.
+
+**The service records, never the command.** `start` hands the order to the daemon and ends: the
+terminal or the script that ran it can be closed, the meeting goes on. The daemon is the one the
+system runs (`vocaline.service`); if it does not run, `start` asks the system to start it
+(`systemctl --user start vocaline.service`) and says at once why if it cannot.
+
+**What is kept, and where.**
+
+- The text: in `$XDG_DATA_HOME/vocaline/meetings.db` (usually
+  `~/.local/share/vocaline/meetings.db`), a SQLite file readable by you only, one turn per piece
+  of speech, each with the time it was said. The vocabulary and the filler words apply as in a
+  dictation.
+- The sound: on the disk first, in `$XDG_DATA_HOME/vocaline/meetings/<number>/`, private to you,
+  in pieces of at most 12 s closed at a pause; each piece is erased as soon as its text is
+  written, and the folder goes with the meeting. Nothing of the sound is left once the meeting
+  is written. `meeting-told` beside them remembers that you answered yes.
+- Nothing leaves the machine.
+
+**How it is decoded.** The engine is loaded once for the length of the meeting
+(`crispasr --server`, on 127.0.0.1, at the lowest priority, 4 threads), on the CPU unless
+`[meeting] backend` says otherwise: the GPU stays free for a dictation. Each piece is decoded once,
+with no grey text. A busy machine falls behind and catches up; `status` says by how much. A
+dictation during a meeting goes first: what you dictate is pasted and is not in the meeting, and
+nothing of the meeting is decoded until the dictation is over. A meeting does not pause the
+media players.
+
+`vocaline daemon --audio-file mic.wav --computer-file computer.wav` plays two 16 kHz mono
+recordings instead of the microphone and the sound of the computer: to try a meeting without
+anyone speaking. Give both: without `--computer-file`, a meeting records what the computer plays.
 
 ## Statistics
 

@@ -5,6 +5,8 @@ mod daemon;
 mod engine;
 mod events;
 mod media;
+mod meeting;
+mod meeting_cli;
 mod meeting_store;
 mod output;
 mod phrases;
@@ -14,7 +16,7 @@ mod stats;
 mod steady;
 mod vocabulary;
 
-use audio::{Microphone, PwRecord, WavFile};
+use audio::{Microphone, PwOutput, PwRecord, WavFile};
 use cli::Cli;
 use config::{Config, Dirs};
 use engine::CrispAsr;
@@ -53,7 +55,11 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli {
         Cli::Help => println!("{}", cli::USAGE),
         Cli::Version => unreachable!("answered above"),
-        Cli::Daemon { audio_file } => run_daemon(&dirs, audio_file.as_deref())?,
+        Cli::Daemon {
+            audio_file,
+            computer_file,
+        } => run_daemon(&dirs, audio_file.as_deref(), computer_file.as_deref())?,
+        Cli::Meeting(order) => meeting_cli::run(order, &dirs, &mut std::io::stdout().lock())?,
         Cli::Command(command) => {
             println!("{}", cli::request(&dirs.socket(), &command.word())?.name());
         }
@@ -92,12 +98,25 @@ fn run(cli: Cli) -> Result<(), String> {
     Ok(())
 }
 
-fn run_daemon(dirs: &Dirs, audio_file: Option<&Path>) -> Result<(), String> {
+fn run_daemon(
+    dirs: &Dirs,
+    audio_file: Option<&Path>,
+    computer_file: Option<&Path>,
+) -> Result<(), String> {
     let config = Config::load(dirs)?;
     let mic: Arc<dyn Microphone> = match audio_file {
         Some(path) => Arc::new(WavFile::new(path)),
         None => Arc::new(PwRecord),
     };
+    let computer: Arc<dyn Microphone> = match computer_file {
+        Some(path) => Arc::new(WavFile::new(path)),
+        None => Arc::new(PwOutput),
+    };
+    let transcriber = Arc::new(meeting::CrispServer::new(
+        config.engine.clone(),
+        config.meeting.backend,
+    ));
+    let fillers = Fillers::new(&config.text.filler_words);
     let engine = Arc::new(CrispAsr::new(config.engine));
     let socket = dirs.socket();
     let listener = daemon::bind(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
@@ -113,20 +132,34 @@ fn run_daemon(dirs: &Dirs, audio_file: Option<&Path>) -> Result<(), String> {
             Timing::default(),
         )) as Box<dyn Paste>
     });
-    daemon::serve(
-        listener,
-        daemon::spawn_recording(
-            Some(Box::new(stats::Store::new(dirs.stats_file()))),
-            mic,
-            engine,
-            paste,
-            hold,
-            Arc::new(Instant::now),
-            dirs.vocabulary_file(),
-            Fillers::new(&config.text.filler_words),
-            config.rule,
-            media::Pauser::for_config(&config.media, Arc::new(media::Mpris)),
-        ),
+    let daemon = daemon::spawn_recording(
+        Some(Box::new(stats::Store::new(dirs.stats_file()))),
+        Arc::clone(&mic),
+        engine,
+        paste,
+        hold,
+        Arc::new(Instant::now),
+        dirs.vocabulary_file(),
+        fillers.clone(),
+        config.rule,
+        media::Pauser::for_config(&config.media, Arc::new(media::Mpris)),
     );
+    // The meeting does not pause the media players: it is not given them.
+    let meetings = meeting::Meetings::new(
+        meeting::Ports {
+            mic,
+            computer,
+            transcriber,
+            clock: Arc::new(meeting::now_ms),
+        },
+        meeting::Places {
+            store: dirs.meetings_file(),
+            sound: dirs.meetings_sound(),
+            vocabulary: dirs.vocabulary_file(),
+        },
+        fillers,
+        daemon.state(),
+    );
+    daemon::serve(listener, daemon.with_meetings(meetings));
     Ok(())
 }

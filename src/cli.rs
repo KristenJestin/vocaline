@@ -2,6 +2,7 @@
 
 use crate::daemon::{Answer, Command};
 use crate::events::State;
+use crate::meeting_cli;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,11 @@ pub const VERSION: &str = match option_env!("VOCALINE_VERSION") {
 pub const USAGE: &str = "\
 usage: vocaline <command>
 
-  daemon [--audio-file <wav>]  own the microphone and the engine; with --audio-file, each
-                               dictation plays that 16 kHz mono recording instead
+  daemon [--audio-file <wav>] [--computer-file <wav>]
+                               own the microphone and the engine; with --audio-file, each
+                               dictation and meeting plays that 16 kHz mono recording instead
+                               of the microphone; with --computer-file, a meeting plays that
+                               one instead of the sound of the computer
   press [--rule <name>]        the key went down: stop when listening, otherwise start; with
                                --rule, the rule of that name governs the dictation it starts
   release                      the key went up: stop if it was held long enough (hold-to-talk)
@@ -36,18 +40,37 @@ usage: vocaline <command>
                                time) by day and by application, and the time from the stop
                                to the paste; with --json, one JSON object. Reads the file
                                the daemon keeps, so the daemon need not run
+  meeting start [--title <t>] [--room] [--yes] [--json]
+                               record a meeting: the microphone (Me, or several people with
+                               --room) and the sound of the computer, written as it goes;
+                               everyone recorded must be told: asked once in a terminal,
+                               --yes says it
+  meeting pause | resume       stop hearing the meeting for a while, then hear it again
+  meeting stop [--wait] [--json]
+                               stop recording; what is left is written after; with --wait,
+                               answer once everything is written
+  meeting status [--json]      the meeting going on, and how far behind its text is
   setup                        download the model and the VAD model the configuration names,
                                if they are missing; their size is shown first
   --version                    print the version, which names the commit it was built from";
 
 #[derive(Debug, PartialEq)]
 pub enum Cli {
-    Daemon { audio_file: Option<PathBuf> },
+    Daemon {
+        audio_file: Option<PathBuf>,
+        computer_file: Option<PathBuf>,
+    },
+    Meeting(meeting_cli::Order),
     Command(Command),
     Watch,
     Last,
-    Teach { heard: String, wanted: String },
-    Stats { json: bool },
+    Teach {
+        heard: String,
+        wanted: String,
+    },
+    Stats {
+        json: bool,
+    },
     Setup,
     Version,
     Help,
@@ -57,10 +80,8 @@ impl Cli {
     pub fn parse(args: &[String]) -> Result<Cli, String> {
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         match words.as_slice() {
-            ["daemon"] => Ok(Cli::Daemon { audio_file: None }),
-            ["daemon", "--audio-file", path] => Ok(Cli::Daemon {
-                audio_file: Some(PathBuf::from(path)),
-            }),
+            ["daemon", options @ ..] => daemon_options(options),
+            ["meeting", words @ ..] => meeting_cli::parse(words).map(Cli::Meeting),
             ["start", "--no-paste"] => Ok(Cli::Command(Command::StartNoPaste)),
             [verb @ ("start" | "press"), "--rule", name] => {
                 Command::parse(&format!("{verb} --rule {name}"))
@@ -83,6 +104,25 @@ impl Cli {
                 .ok_or_else(|| format!("unknown command: {word}")),
             _ => Err("expected one command".into()),
         }
+    }
+}
+
+fn daemon_options(mut words: &[&str]) -> Result<Cli, String> {
+    let (mut audio_file, mut computer_file) = (None, None);
+    while let [option, path, rest @ ..] = words {
+        match *option {
+            "--audio-file" => audio_file = Some(PathBuf::from(path)),
+            "--computer-file" => computer_file = Some(PathBuf::from(path)),
+            _ => break,
+        }
+        words = rest;
+    }
+    match words {
+        [] => Ok(Cli::Daemon {
+            audio_file,
+            computer_file,
+        }),
+        _ => Err(format!("daemon: unexpected {:?}", words.join(" "))),
     }
 }
 
@@ -160,12 +200,29 @@ mod tests {
     fn each_command_is_read_from_its_word() {
         assert_eq!(
             Cli::parse(&args(&["daemon"])),
-            Ok(Cli::Daemon { audio_file: None })
+            Ok(Cli::Daemon {
+                audio_file: None,
+                computer_file: None
+            })
         );
         assert_eq!(
             Cli::parse(&args(&["daemon", "--audio-file", "a.wav"])),
             Ok(Cli::Daemon {
-                audio_file: Some("a.wav".into())
+                audio_file: Some("a.wav".into()),
+                computer_file: None
+            })
+        );
+        assert_eq!(
+            Cli::parse(&args(&[
+                "daemon",
+                "--audio-file",
+                "a.wav",
+                "--computer-file",
+                "c.wav"
+            ])),
+            Ok(Cli::Daemon {
+                audio_file: Some("a.wav".into()),
+                computer_file: Some("c.wav".into())
             })
         );
         assert_eq!(

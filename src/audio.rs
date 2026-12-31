@@ -28,25 +28,32 @@ pub trait Capture: Send {
 pub struct PwRecord;
 
 impl PwRecord {
-    fn command(program: &Path) -> Command {
+    /// `extra` goes before the output, which is the standard output.
+    fn command(program: &Path, extra: &[&str]) -> Command {
         let mut command = Command::new(program);
-        command.args([
-            "--raw",
-            "--rate",
-            "16000",
-            "--channels",
-            "1",
-            "--format",
-            "s16",
-            "-",
-        ]);
+        command
+            .args([
+                "--raw",
+                "--rate",
+                "16000",
+                "--channels",
+                "1",
+                "--format",
+                "s16",
+            ])
+            .args(extra)
+            .arg("-");
         command
     }
 }
 
 impl PwRecord {
     fn spawn(program: &Path) -> io::Result<Box<dyn Capture>> {
-        let mut child = PwRecord::command(program)
+        PwRecord::spawn_with(program, &[])
+    }
+
+    fn spawn_with(program: &Path, extra: &[&str]) -> io::Result<Box<dyn Capture>> {
+        let mut child = PwRecord::command(program, extra)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -78,6 +85,20 @@ impl PwRecord {
 impl Microphone for PwRecord {
     fn open(&self) -> io::Result<Box<dyn Capture>> {
         PwRecord::spawn(Path::new("pw-record"))
+    }
+}
+
+/// What the computer plays on its default output, through `pw-record`, which follows the default
+/// output when it changes: the other side of a call.
+pub struct PwOutput;
+
+impl PwOutput {
+    const SINK: [&str; 2] = ["-P", "stream.capture.sink=true"];
+}
+
+impl Microphone for PwOutput {
+    fn open(&self) -> io::Result<Box<dyn Capture>> {
+        PwRecord::spawn_with(Path::new("pw-record"), &PwOutput::SINK)
     }
 }
 
@@ -310,12 +331,22 @@ mod tests {
 
     #[test]
     fn pw_record_captures_16_khz_mono_raw_samples_on_its_output() {
-        let command = PwRecord::command(Path::new("pw-record"));
+        let command = PwRecord::command(Path::new("pw-record"), &[]);
         assert_eq!(command.get_program(), "pw-record");
         let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(
             args.join(" "),
             "--raw --rate 16000 --channels 1 --format s16 -"
+        );
+    }
+
+    #[test]
+    fn the_sound_of_the_computer_is_captured_from_the_default_output() {
+        let command = PwRecord::command(Path::new("pw-record"), &PwOutput::SINK);
+        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(
+            args.join(" "),
+            "--raw --rate 16000 --channels 1 --format s16 -P stream.capture.sink=true -"
         );
     }
 
