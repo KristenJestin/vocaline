@@ -218,6 +218,7 @@ fn report(title: Option<&str>, status: &str, behind_s: u64) -> Report {
         last: 44,
         behind_s,
         keeps_sound: false,
+        problems: Vec::new(),
     }
 }
 
@@ -245,6 +246,25 @@ fn a_person_reads_the_meeting_as_the_issue_shows_it() {
         ..planning.clone()
     };
     assert!(human(&kept, Shown::Status, now).ends_with("\n  sound    kept"));
+    // What goes wrong is said while it lasts, one line each, and not otherwise.
+    let wrong = Report {
+        problems: vec![
+            "the engine of meeting 12 could not start: no model".into(),
+            "the mic track ended, it is opened again".into(),
+        ],
+        ..planning.clone()
+    };
+    assert_eq!(
+        human(&wrong, Shown::Status, now)
+            .lines()
+            .skip(3)
+            .collect::<Vec<_>>(),
+        [
+            "  problem  the engine of meeting 12 could not start: no model",
+            "  problem  the mic track ended, it is opened again"
+        ]
+    );
+    assert!(!human(&planning, Shown::Status, now).contains("problem"));
     assert_eq!(
         human(
             &report(Some("Planning"), "finishing", 9),
@@ -271,7 +291,7 @@ fn a_program_reads_one_object_and_an_error_is_one_sentence() {
     let line = serde_json::to_string(&report(Some("Planning"), "recording", 6)).unwrap();
     assert_eq!(
         line,
-        r#"{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false}"#
+        r#"{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"problems":[]}"#
     );
     assert_eq!(
         read_answer(&line),

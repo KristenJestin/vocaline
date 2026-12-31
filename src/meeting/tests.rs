@@ -48,6 +48,8 @@ struct Source {
     gone: AtomicBool,
     /// Nothing is heard but what is said: no silence between.
     held: Arc<AtomicBool>,
+    /// How many times it was asked to open, whether it did or not.
+    tried: AtomicUsize,
     feed: Mutex<Option<mpsc::Sender<Vec<i16>>>>,
     opened: AtomicUsize,
     open_now: Arc<AtomicUsize>,
@@ -67,6 +69,7 @@ struct SourceCapture {
 
 impl Microphone for Source {
     fn open(&self) -> io::Result<Box<dyn Capture>> {
+        self.tried.fetch_add(1, Ordering::SeqCst);
         if self.fail || self.gone.load(Ordering::SeqCst) {
             return Err(io::Error::other("no such device"));
         }
@@ -183,6 +186,8 @@ struct FakeEngine {
     dies_on: Option<&'static str>,
     /// A server answers nothing once it has answered this many pieces.
     tired_after: Option<usize>,
+    /// Does not start, until a test sets it back.
+    no_start: AtomicBool,
     started: AtomicUsize,
     loaded: Arc<AtomicUsize>,
     /// The pieces it was given, by length.
@@ -209,6 +214,9 @@ impl Transcriber for FakeEngine {
 
     fn start(&self) -> io::Result<Box<dyn Server>> {
         self.started.fetch_add(1, Ordering::SeqCst);
+        if self.no_start.load(Ordering::SeqCst) {
+            return Err(io::Error::other("the model cannot be loaded"));
+        }
         self.loaded.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(FakeServer {
             gate: self.gate.clone(),
@@ -318,6 +326,8 @@ struct Desk {
     engine: Arc<FakeEngine>,
     clock: Arc<FakeClock>,
     places: PathBuf,
+    /// What the meetings told, in order.
+    told: Arc<Mutex<Vec<Event>>>,
 }
 
 fn desk(name: &str, mic: Source, computer: Source, engine: FakeEngine) -> Desk {
@@ -395,6 +405,9 @@ fn desk_in(
         Fillers::new(&["euh".to_string()]),
         dictation,
     );
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&told);
+    meetings.tell_to(move |event| sink.lock().unwrap().push(event));
     Desk {
         meetings,
         mic,
@@ -402,6 +415,7 @@ fn desk_in(
         engine,
         clock,
         places,
+        told,
     }
 }
 
@@ -413,7 +427,14 @@ impl Desk {
 
     /// The daemon started again on the same disk and clock, which takes up what it finds.
     fn again(&self, engine: FakeEngine) -> Desk {
-        let desk = desk_in(
+        let desk = self.restarted(engine);
+        desk.meetings.recover();
+        desk
+    }
+
+    /// The daemon started again, before it has taken anything up.
+    fn restarted(&self, engine: FakeEngine) -> Desk {
+        desk_in(
             self.places.clone(),
             Arc::clone(&self.clock),
             Source::default(),
@@ -421,9 +442,7 @@ impl Desk {
             engine,
             Arc::new(Mutex::new(State::Idle)),
             false,
-        );
-        desk.meetings.recover();
-        desk
+        )
     }
 
     /// Moves both clocks, as a sleep or a gap does.
@@ -459,6 +478,41 @@ impl Desk {
 
     fn sound(&self, id: i64) -> PathBuf {
         self.places.join("meetings").join(id.to_string())
+    }
+
+    /// The lines of the `meeting` events told so far.
+    fn meeting_lines(&self) -> Vec<String> {
+        let told = self.told.lock().unwrap();
+        told.iter()
+            .filter(|e| matches!(e, Event::Meeting { .. }))
+            .map(Event::to_line)
+            .collect()
+    }
+
+    /// The messages of the `error` events told so far.
+    fn errors(&self) -> Vec<String> {
+        let told = self.told.lock().unwrap();
+        told.iter()
+            .filter_map(|e| match e {
+                Event::Error { message } => Some(message.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn wait_meeting_lines(&self, count: usize) {
+        wait_until(
+            &format!("{count} meeting events, got {:?}", self.meeting_lines()),
+            || self.meeting_lines().len() >= count,
+        );
+    }
+
+    fn problems(&self) -> Vec<String> {
+        self.meetings
+            .status()
+            .unwrap()
+            .map(|report| report.problems)
+            .unwrap_or_default()
     }
 }
 
@@ -935,7 +989,7 @@ fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
     assert_eq!(
         start,
         format!(
-            r#"{{"meeting":1,"title":"Planning","status":"recording","started_at":"{started}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false}}"#
+            r#"{{"meeting":1,"title":"Planning","status":"recording","started_at":"{started}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false,"problems":[]}}"#
         )
     );
     assert!(started.ends_with(":00"), "{started}");
@@ -966,7 +1020,7 @@ fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
     assert_eq!(
         desk.meetings.answer("start"),
         format!(
-            r#"{{"meeting":2,"title":null,"status":"recording","started_at":"{}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false}}"#,
+            r#"{{"meeting":2,"title":null,"status":"recording","started_at":"{}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false,"problems":[]}}"#,
             iso(T0 + 60_000)
         )
     );
@@ -1701,4 +1755,522 @@ fn kept_when_asked_the_whole_sound_is_played_back() {
         !desk.sound(id).exists(),
         "the pieces are erased all the same"
     );
+}
+
+// What the meeting says as it goes: the events (`docs/events.md`) and the problems.
+
+impl Desk {
+    fn line(&self, id: i64, title: Option<&str>, status: &str, started: i64) -> String {
+        Event::Meeting {
+            meeting: Some(id),
+            title: title.map(String::from),
+            status: Some(status.into()),
+            started_at: Some(iso(started)),
+        }
+        .to_line()
+    }
+
+    fn wait_turns(&self, id: i64, count: usize) {
+        wait_until(&format!("{count} turns"), || self.turns(id).len() >= count);
+    }
+}
+
+#[test]
+fn each_change_of_a_meeting_is_told_with_its_number_its_title_and_its_start() {
+    let desk = desk(
+        "told-each",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("Planning", false).unwrap().meeting;
+    desk.meetings.pause().unwrap();
+    // Nothing changed: nothing is told.
+    desk.meetings.pause().unwrap();
+    desk.meetings.resume().unwrap();
+    desk.meetings.resume().unwrap();
+    desk.meetings.stop().unwrap();
+    desk.meetings.stop().unwrap();
+    desk.wait_done(id);
+    desk.wait_meeting_lines(5);
+    let said = |status| desk.line(id, Some("Planning"), status, T0);
+    assert_eq!(
+        desk.meeting_lines(),
+        [
+            said("recording"),
+            said("paused"),
+            said("recording"),
+            said("finishing"),
+            said("done")
+        ]
+    );
+    assert_eq!(
+        said("recording"),
+        format!(
+            r#"{{"type":"meeting","meeting":1,"title":"Planning","status":"recording","started_at":"{}"}}"#,
+            iso(T0)
+        )
+    );
+}
+
+#[test]
+fn a_meeting_with_no_title_is_told_with_a_null_title() {
+    let desk = desk(
+        "told-untitled",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("  ", false).unwrap().meeting;
+    assert_eq!(desk.meeting_lines(), [desk.line(id, None, "recording", T0)]);
+    assert!(desk.meeting_lines()[0].contains(r#""title":null"#));
+    desk.finish();
+}
+
+#[test]
+fn what_is_said_in_a_meeting_is_never_in_what_is_told() {
+    let desk = desk(
+        "told-silent",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("Planning", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha bravo"));
+    desk.mic.say(&quiet(1.0));
+    desk.finish();
+    desk.wait_meeting_lines(3);
+    let told = format!("{:?}", desk.told.lock().unwrap());
+    assert!(!told.contains("alpha") && !told.contains("bravo"), "{told}");
+    assert_eq!(said(&desk.turns(id)).len(), 1);
+}
+
+#[test]
+fn a_meeting_cut_when_the_daemon_starts_is_told_finishing_then_cut() {
+    let desk = desk(
+        "told-cut",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("Planning", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    desk.kill();
+    desk.later(6 * 60_000);
+    let again = desk.again(FakeEngine::default());
+    again.wait_done(id);
+    again.wait_meeting_lines(2);
+    let said = |status| again.line(id, Some("Planning"), status, T0);
+    assert_eq!(again.meeting_lines(), [said("finishing"), said("cut")]);
+}
+
+#[test]
+fn a_meeting_taken_up_after_a_crash_is_told_in_the_state_it_was_in() {
+    let desk = desk(
+        "told-taken-up",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = desk.meetings.start("Planning", false).unwrap().meeting;
+    desk.kill();
+    desk.later(20_000);
+    let again = desk.again(FakeEngine::default());
+    again.wait_status("recording");
+    assert_eq!(
+        again.meeting_lines(),
+        [again.line(id, Some("Planning"), "recording", T0)]
+    );
+    again.meetings.pause().unwrap();
+    again.kill();
+    let paused = again.again(FakeEngine::default());
+    paused.wait_status("paused");
+    assert_eq!(
+        paused.meeting_lines(),
+        [paused.line(id, Some("Planning"), "paused", T0)]
+    );
+}
+
+#[test]
+fn an_engine_that_does_not_start_is_one_error_however_many_tries_and_status_says_it() {
+    let desk = desk(
+        "problem-no-start",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            no_start: AtomicBool::new(true),
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    wait_until("the engine to be tried again and again", || {
+        desk.engine.started.load(Ordering::SeqCst) >= 5
+    });
+    let sentence = "the engine of meeting 1 could not start: the model cannot be loaded";
+    assert_eq!(desk.errors(), [sentence]);
+    assert_eq!(desk.problems(), [sentence]);
+    assert!(
+        desk.meetings
+            .answer("status")
+            .ends_with(&format!(r#","problems":["{sentence}"]}}"#)),
+        "{}",
+        desk.meetings.answer("status")
+    );
+    // It starts: the text comes, and status says no more.
+    desk.engine.no_start.store(false, Ordering::SeqCst);
+    desk.wait_turns(id, 1);
+    wait_until("the problem to be over", || desk.problems().is_empty());
+    assert_eq!(desk.errors().len(), 1);
+    desk.finish();
+    assert_eq!(said(&desk.turns(id)), [(Some(0), "alpha".into())]);
+}
+
+#[test]
+fn an_engine_that_fails_piece_after_piece_is_one_error_and_one_piece_missed_is_none() {
+    let desk = desk(
+        "problem-fails",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            dies_on: Some("bravo"),
+            ..FakeEngine::default()
+        },
+    );
+    let id = desk.meetings.start("", false).unwrap().meeting;
+    let mut turns = 0;
+    let mut say = |words: &str| {
+        desk.mic.say(&sentence(words));
+        desk.mic.say(&quiet(1.0));
+        turns += 1;
+        desk.wait_turns(id, turns);
+    };
+    say("alpha");
+    say("bravo");
+    // One piece missed, then one that is heard: not an error.
+    assert_eq!((desk.errors().len(), desk.problems().len()), (0, 0));
+    say("charlie");
+    say("bravo");
+    assert_eq!((desk.errors().len(), desk.problems().len()), (0, 0));
+    // Two in a row: the engine is failing.
+    say("bravo");
+    assert_eq!(desk.errors().len(), 1, "{:?}", desk.errors());
+    assert_eq!(desk.problems(), desk.errors());
+    // Not told again for the next one.
+    say("bravo");
+    assert_eq!(desk.errors().len(), 1);
+    // A piece it hears: over.
+    say("alpha");
+    assert!(desk.problems().is_empty());
+    assert_eq!(desk.errors().len(), 1);
+    // Failing again is a new problem.
+    say("bravo");
+    say("bravo");
+    assert_eq!(desk.errors().len(), 2);
+    desk.finish();
+}
+
+#[test]
+fn a_track_that_is_lost_is_one_error_and_status_says_it_until_it_is_heard_again() {
+    let desk = desk(
+        "problem-track",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    desk.meetings.start("", false).unwrap();
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.gone.store(true, Ordering::SeqCst);
+    desk.mic.unplug();
+    wait_until("the microphone to be tried again and again", || {
+        desk.mic.tried.load(Ordering::SeqCst) >= 6
+    });
+    let errors = desk.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].starts_with("the mic track ended, it is opened again"),
+        "{errors:?}"
+    );
+    assert_eq!(desk.problems(), errors);
+    // The other track is fine.
+    desk.computer.say(&sentence("bravo"));
+    assert_eq!(desk.problems().len(), 1);
+    desk.mic.gone.store(false, Ordering::SeqCst);
+    wait_until("the microphone to be opened again", || {
+        desk.mic.opened.load(Ordering::SeqCst) == 2
+    });
+    desk.mic.say(&sentence("charlie"));
+    wait_until("the problem to be over", || desk.problems().is_empty());
+    assert_eq!(desk.errors().len(), 1);
+    // Lost again: another problem.
+    desk.mic.unplug();
+    wait_until("the second error", || desk.errors().len() == 2);
+    desk.finish();
+}
+
+#[test]
+fn a_track_that_cannot_be_opened_when_a_meeting_is_taken_up_is_an_error() {
+    let desk = desk(
+        "problem-taken-up",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    desk.meetings.start("", false).unwrap();
+    desk.kill();
+    desk.later(20_000);
+    let again = desk.restarted(FakeEngine::default());
+    again.computer.gone.store(true, Ordering::SeqCst);
+    again.meetings.recover();
+    wait_until("the error", || !again.errors().is_empty());
+    let errors = again.errors();
+    assert!(
+        errors[0].starts_with("the computer track cannot be opened, it is tried again"),
+        "{errors:?}"
+    );
+    assert_eq!(again.problems(), errors);
+}
+
+#[test]
+fn the_problem_of_a_track_ends_with_the_pause_and_with_the_stop() {
+    let desk = desk(
+        "problem-pause",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    desk.meetings.start("", false).unwrap();
+    desk.mic.gone.store(true, Ordering::SeqCst);
+    desk.mic.unplug();
+    wait_until("the problem", || desk.problems().len() == 1);
+    desk.meetings.pause().unwrap();
+    assert!(desk.problems().is_empty());
+    assert_eq!(desk.errors().len(), 1);
+    desk.mic.gone.store(false, Ordering::SeqCst);
+    desk.meetings.resume().unwrap();
+    desk.mic.gone.store(true, Ordering::SeqCst);
+    desk.mic.unplug();
+    wait_until("the problem again", || desk.problems().len() == 1);
+    let id = desk.meetings.stop().unwrap().meeting;
+    assert!(desk.problems().is_empty());
+    desk.wait_done(id);
+}
+
+// The readers: a program that watches the stream.
+
+#[derive(Clone, Default)]
+struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Lines {
+    fn all(&self) -> Vec<String> {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    fn wait(&self, count: usize) -> Vec<String> {
+        wait_until(&format!("{count} lines, got {:?}", self.all()), || {
+            self.all().len() >= count
+        });
+        self.all()
+    }
+
+    /// The lines whose `type` is `kind`.
+    fn of(&self, kind: &str) -> Vec<String> {
+        let marker = format!(r#"{{"type":"{kind}""#);
+        self.all()
+            .into_iter()
+            .filter(|l| l.starts_with(&marker))
+            .collect()
+    }
+}
+
+const HELLO: &str = r#"{"type":"hello","version":1}"#;
+const IDLE: &str = r#"{"type":"state","state":"idle"}"#;
+
+#[test]
+fn a_reader_that_connects_in_the_middle_learns_the_meeting_at_once_and_none_when_there_is_none() {
+    let dictation = dictation_daemon(None);
+    let desk = desk_with(
+        "stream-middle",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+        dictation.state(),
+        "",
+    );
+    let daemon = dictation.with_meetings(desk.meetings.clone());
+    let none = Event::no_meeting().to_line();
+    let early = Lines::default();
+    daemon.watch(Box::new(early.clone()));
+    assert_eq!(early.wait(3), [HELLO, IDLE, &none]);
+
+    let id = desk.meetings.start("Planning", false).unwrap().meeting;
+    let at = |status| desk.line(id, Some("Planning"), status, T0);
+    assert_eq!(early.wait(4)[3], at("recording"));
+    desk.meetings.pause().unwrap();
+    assert_eq!(early.wait(5)[4], at("paused"));
+    let middle = Lines::default();
+    daemon.watch(Box::new(middle.clone()));
+    assert_eq!(middle.wait(3), [HELLO, IDLE, &at("paused")]);
+
+    desk.meetings.resume().unwrap();
+    desk.meetings.stop().unwrap();
+    desk.wait_done(id);
+    let end = early.wait(8);
+    assert_eq!(
+        end[3..],
+        [
+            at("recording"),
+            at("paused"),
+            at("recording"),
+            at("finishing"),
+            at("done")
+        ]
+    );
+    // Over: there is no meeting any more.
+    let late = Lines::default();
+    daemon.watch(Box::new(late.clone()));
+    assert_eq!(late.wait(3), [HELLO, IDLE, &none]);
+    assert_eq!(
+        middle.wait(6)[2..],
+        [at("paused"), at("recording"), at("finishing"), at("done")]
+    );
+}
+
+#[test]
+fn a_reader_that_connects_before_the_recovery_is_over_is_told_the_meeting_taken_up() {
+    let before = desk(
+        "stream-recovery",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = before.meetings.start("Planning", false).unwrap().meeting;
+    before.kill();
+    before.later(6 * 60_000);
+    let restarted = before.restarted(FakeEngine::default());
+    let daemon = dictation_daemon(None).with_meetings(restarted.meetings.clone());
+    let reader = Lines::default();
+    daemon.watch(Box::new(reader.clone()));
+    assert_eq!(reader.wait(3)[2], Event::no_meeting().to_line());
+    restarted.meetings.recover();
+    restarted.wait_done(id);
+    let at = |status| restarted.line(id, Some("Planning"), status, T0);
+    assert_eq!(reader.wait(5)[3..], [at("finishing"), at("cut")]);
+}
+
+#[test]
+fn a_daemon_restarted_in_the_middle_of_a_meeting_tells_a_reader_that_connects_after() {
+    let before = desk(
+        "stream-restart",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+    );
+    let id = before.meetings.start("Planning", false).unwrap().meeting;
+    before.kill();
+    before.later(20_000);
+    let restarted = before.restarted(FakeEngine::default());
+    let daemon = dictation_daemon(None).with_meetings(restarted.meetings.clone());
+    restarted.meetings.recover();
+    restarted.wait_status("recording");
+    let reader = Lines::default();
+    daemon.watch(Box::new(reader.clone()));
+    assert_eq!(
+        reader.wait(3)[2],
+        restarted.line(id, Some("Planning"), "recording", T0)
+    );
+    restarted.finish();
+}
+
+#[test]
+fn a_dictation_during_a_meeting_leaves_its_own_states_as_they_are() {
+    let dictation = dictation_daemon(None);
+    let desk = desk_with(
+        "stream-dictation",
+        Source::default(),
+        Source::default(),
+        FakeEngine::default(),
+        dictation.state(),
+        "",
+    );
+    let daemon = dictation.with_meetings(desk.meetings.clone());
+    let reader = Lines::default();
+    daemon.watch(Box::new(reader.clone()));
+    let id = desk.meetings.start("Planning", false).unwrap().meeting;
+    reader.wait(4);
+    daemon.command(Command::Start).unwrap();
+    wait_until("listening", || {
+        daemon.command(Command::Status) == Ok(State::Listening)
+    });
+    daemon.command(Command::Stop).unwrap();
+    wait_until("idle", || {
+        daemon.command(Command::Status) == Ok(State::Idle)
+    });
+    wait_until("the last state", || reader.of("state").len() == 5);
+    let states: Vec<String> = reader.of("state");
+    assert_eq!(
+        states,
+        ["idle", "loading", "listening", "stopping", "idle"]
+            .map(|s| format!(r#"{{"type":"state","state":"{s}"}}"#))
+    );
+    // The meeting says nothing of the dictation, and it goes on.
+    assert_eq!(
+        reader.of("meeting"),
+        [
+            Event::no_meeting().to_line(),
+            desk.line(id, Some("Planning"), "recording", T0)
+        ]
+    );
+    desk.finish();
+}
+
+#[test]
+fn a_problem_of_the_meeting_is_an_error_event_for_the_readers() {
+    let dictation = dictation_daemon(None);
+    let desk = desk_with(
+        "stream-error",
+        Source::default(),
+        Source::default(),
+        FakeEngine {
+            no_start: AtomicBool::new(true),
+            ..FakeEngine::default()
+        },
+        dictation.state(),
+        "",
+    );
+    let daemon = dictation.with_meetings(desk.meetings.clone());
+    let reader = Lines::default();
+    daemon.watch(Box::new(reader.clone()));
+    desk.meetings.start("", false).unwrap();
+    desk.mic.say(&sentence("alpha"));
+    desk.mic.say(&quiet(1.0));
+    wait_until("the engine to be tried again", || {
+        desk.engine.started.load(Ordering::SeqCst) >= 4
+    });
+    wait_until("the error", || reader.of("error").len() == 1);
+    assert_eq!(
+        reader.of("error"),
+        [
+            r#"{"type":"error","message":"the engine of meeting 1 could not start: the model cannot be loaded"}"#
+        ]
+    );
+    desk.engine.no_start.store(false, Ordering::SeqCst);
+    desk.finish();
 }
