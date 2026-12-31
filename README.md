@@ -362,15 +362,40 @@ its input. With `--room`, several people are around the microphone: none of them
 
 `start`, `stop` and `status` take `--json`, and then print one object, times in
 ISO 8601 with their offset; `last` is the number of the last turn written, `behind_s` the seconds
-of sound heard and not yet written, `keeps_sound` whether the sound stays (see `keep_audio` below);
-with no meeting going on, `status` prints `{"meeting":null}`:
+of sound heard and not yet written, `keeps_sound` whether the sound stays (see `keep_audio` below),
+`problems` what goes wrong right now (empty when nothing does, see below); with no meeting going on, `status` prints `{"meeting":null}`:
 
 ```json
-{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false}
+{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"problems":[]}
 ```
 
 An error is one sentence on the error output and an exit code that is not 0. Only one meeting
 goes on at a time; a microphone that cannot be opened makes none.
+
+**One sees all along that a meeting is recorded.** Vocaline has no window; it says so in the
+event stream (`vocaline watch`, see `docs/events.md`), where a desktop shows it. A `meeting`
+event tells each change, with the number, the title and when it started, never a word of what is
+said, and a program that connects in the middle is told the meeting at once:
+
+```
+{"type":"hello","version":1}
+{"type":"state","state":"idle"}
+{"type":"meeting","meeting":12,"title":"Planning","status":"paused","started_at":"2026-12-31T14:00:00+01:00"}
+{"type":"meeting","meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00"}
+```
+
+What goes wrong while a meeting is recorded, and that you must know (the engine does not start or
+fails piece after piece, the microphone or the sound of the computer is lost), is an `error` event,
+told once however many times the service tries again. `vocaline meeting status` says it for as
+long as it lasts, and no more once it is over:
+
+```
+$ vocaline meeting status
+recording 12 "Planning" for 42 min, since 14:00
+  text     6 s behind
+  sound    erased once written
+  problem  the mic track ended, it is opened again
+```
 
 **The service records, never the command.** `start` hands the order to the daemon and ends: the
 terminal or the script that ran it can be closed, the meeting goes on. The daemon is the one the
