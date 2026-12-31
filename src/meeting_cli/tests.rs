@@ -27,7 +27,8 @@ fn each_meeting_command_is_read_from_its_words() {
             title: "Planning".into(),
             room: true,
             yes: true,
-            json: true
+            json: true,
+            every: None
         })
     );
     assert_eq!(
@@ -36,7 +37,8 @@ fn each_meeting_command_is_read_from_its_words() {
             title: String::new(),
             room: false,
             yes: false,
-            json: false
+            json: false,
+            every: None
         })
     );
     assert_eq!(parse(&words("pause")), Ok(Order::Pause));
@@ -219,6 +221,7 @@ fn report(title: Option<&str>, status: &str, behind_s: u64) -> Report {
         behind_s,
         keeps_sound: false,
         problems: Vec::new(),
+        every: Some(Every::Minutes(10)),
     }
 }
 
@@ -239,13 +242,17 @@ fn a_person_reads_the_meeting_as_the_issue_shows_it() {
     );
     assert_eq!(
         lines.collect::<Vec<_>>(),
-        ["  text     6 s behind", "  sound    erased once written"]
+        [
+            "  text     6 s behind",
+            "  sound    erased once written",
+            "  announce every 10 min"
+        ]
     );
     let kept = Report {
         keeps_sound: true,
         ..planning.clone()
     };
-    assert!(human(&kept, Shown::Status, now).ends_with("\n  sound    kept"));
+    assert!(human(&kept, Shown::Status, now).contains("\n  sound    kept\n"));
     // What goes wrong is said while it lasts, one line each, and not otherwise.
     let wrong = Report {
         problems: vec![
@@ -257,7 +264,7 @@ fn a_person_reads_the_meeting_as_the_issue_shows_it() {
     assert_eq!(
         human(&wrong, Shown::Status, now)
             .lines()
-            .skip(3)
+            .skip(4)
             .collect::<Vec<_>>(),
         [
             "  problem  the engine of meeting 12 could not start: no model",
@@ -291,7 +298,7 @@ fn a_program_reads_one_object_and_an_error_is_one_sentence() {
     let line = serde_json::to_string(&report(Some("Planning"), "recording", 6)).unwrap();
     assert_eq!(
         line,
-        r#"{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"problems":[]}"#
+        r#"{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false,"problems":[],"every":"10m"}"#
     );
     assert_eq!(
         read_answer(&line),
@@ -310,4 +317,74 @@ fn a_program_reads_one_object_and_an_error_is_one_sentence() {
     )
     .unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), format!("{line}\n"));
+}
+
+#[test]
+fn the_pace_of_the_announcements_is_read_at_the_start_and_from_the_every_command() {
+    assert_eq!(
+        parse(&words("start --every 5m --title Planning")),
+        Ok(Order::Start {
+            title: "Planning".into(),
+            room: false,
+            yes: false,
+            json: false,
+            every: Some(Every::Minutes(5))
+        })
+    );
+    assert_eq!(
+        parse(&words("start --every never")),
+        Ok(Order::Start {
+            title: String::new(),
+            room: false,
+            yes: false,
+            json: false,
+            every: Some(Every::Never)
+        })
+    );
+    assert_eq!(
+        parse(&words("every 30m")),
+        Ok(Order::Every(Every::Minutes(30)))
+    );
+    assert_eq!(parse(&words("every never")), Ok(Order::Every(Every::Never)));
+    for wrong in [
+        "every",
+        "every soon",
+        "every 0m",
+        "every 61m",
+        "every 5",
+        "every 5m 6m",
+        "start --every",
+    ] {
+        assert!(parse(&words(wrong)).is_err(), "{wrong}");
+    }
+    // A bad pace is refused in one sentence that says the value and what is allowed.
+    let refused = parse(&words("every 90m")).unwrap_err();
+    assert!(!refused.contains('\n'), "{refused}");
+    assert!(
+        refused.contains("\"90m\"") && refused.contains("1m to 60m, or never"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn the_status_says_the_pace_and_a_meeting_over_says_none() {
+    let now: jiff::Timestamp = "2026-12-31T14:42:10+01:00".parse().unwrap();
+    let never = Report {
+        every: Some(Every::Never),
+        ..report(None, "recording", 0)
+    };
+    assert!(human(&never, Shown::Status, now).ends_with("\n  announce never"));
+    let over = Report {
+        every: None,
+        ..report(None, "done", 0)
+    };
+    assert!(!human(&over, Shown::Status, now).contains("announce"));
+    assert_eq!(
+        human(&never, Shown::Paced, now),
+        "recording 12: its progress is never announced"
+    );
+    assert_eq!(
+        human(&report(Some("Planning"), "paused", 0), Shown::Paced, now),
+        "paused 12 \"Planning\": its progress is announced every 10 min"
+    );
 }

@@ -40,16 +40,21 @@ usage: vocaline <command>
                                time) by day and by application, and the time from the stop
                                to the paste; with --json, one JSON object. Reads the file
                                the daemon keeps, so the daemon need not run
-  meeting start [--title <t>] [--room] [--yes] [--json]
+  meeting start [--title <t>] [--room] [--yes] [--every <pace>] [--json]
                                record a meeting: the microphone (Me, or several people with
                                --room) and the sound of the computer, written as it goes;
                                everyone recorded must be told: asked once in a terminal,
-                               --yes says it
+                               --yes says it; its progress is announced to the programs that
+                               listen every <pace> (1m to 60m, or never; [meeting] every
+                               says it when none is given)
+  meeting every <pace>         change how often the progress of the meeting going on is
+                               announced: 1m to 60m, or never
   meeting pause | resume       stop hearing the meeting for a while, then hear it again
   meeting stop [--wait] [--json]
                                stop recording; what is left is written after; with --wait,
                                answer once everything is written
-  meeting status [--json]      the meeting going on, and how far behind its text is
+  meeting status [--json]      the meeting going on, how far behind its text is, and the pace
+                               of its announcements
   meeting list [--json]        the meetings, the most recent first
   meeting read [<n>] [--after <turn>] [--from 14:00] [--to 14:10] [--last 5m] [--follow]
                [--json]        what was said in a meeting (the one going on, otherwise the
