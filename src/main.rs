@@ -60,9 +60,7 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     // Nor does the list of what is announced: a program asks before Vocaline ever ran.
     if cli == Cli::Events {
-        let list =
-            serde_json::to_string_pretty(&meeting::described()).map_err(|e| e.to_string())?;
-        println!("{list}");
+        println!("{:#}", meeting::VOCALINE.describe());
         return Ok(());
     }
     let dirs = Dirs::from_env()?;

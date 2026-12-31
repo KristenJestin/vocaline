@@ -181,8 +181,8 @@ dependencies = [
 
 [[package]]
 name = "bugle"
-version = "0.1.0"
-source = "git+https://github.com/KristenJestin/bugle?tag=v0.1.0#7ca7799e10af9f13b764f00c0f02d3ca74f3ce97"
+version = "0.2.0"
+source = "git+https://github.com/KristenJestin/bugle?tag=v0.2.0#55898790f6db70c2a8d3bf2b442ab2a1cfa79967"
 dependencies = [
  "rustix",
  "serde",

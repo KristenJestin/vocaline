@@ -171,7 +171,7 @@ data.
 
 | Event | Data |
 |---|---|
-| `MeetingStarted` | `meeting`: its number; `title`: the title, empty when none was given |
+| `MeetingStarted` | `meeting`: its number; `title`: the title, null when none was given |
 | `MeetingProgressed` | `meeting`; `first` and `last`: the numbers of the first and the last turn written since the announcement before |
 | `MeetingEnded` | `meeting`; `last`: the number of its last turn, 0 when it has none; `duration_s`: seconds from its start to its end, pauses included; `cut`: true when the machine or the service stopping ended it |
 
