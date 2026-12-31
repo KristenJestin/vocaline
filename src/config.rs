@@ -58,6 +58,18 @@ impl Dirs {
         self.data.join("stats.jsonl")
     }
 
+    /// The meetings: one SQLite file, readable by its owner only.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the daemon (#66) and the command line (#67) will use it"
+        )
+    )]
+    pub fn meetings_file(&self) -> PathBuf {
+        self.data.join("meetings.db")
+    }
+
     pub fn socket(&self) -> PathBuf {
         self.runtime.join("vocaline.sock")
     }
@@ -493,6 +505,18 @@ mod tests {
         assert_eq!(
             dirs.stats_file(),
             PathBuf::from("/home/u/.local/share/vocaline/stats.jsonl")
+        );
+    }
+
+    #[test]
+    fn the_meetings_are_kept_in_the_data_folder() {
+        let dirs = Dirs {
+            data: PathBuf::from("/home/u/.local/share/vocaline"),
+            ..dirs()
+        };
+        assert_eq!(
+            dirs.meetings_file(),
+            PathBuf::from("/home/u/.local/share/vocaline/meetings.db")
         );
     }
 

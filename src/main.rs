@@ -5,6 +5,7 @@ mod daemon;
 mod engine;
 mod events;
 mod media;
+mod meeting_store;
 mod output;
 mod phrases;
 mod rules;
