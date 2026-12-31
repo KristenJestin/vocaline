@@ -45,31 +45,12 @@ sha256sums=('167388098569786ef3ef1be97bed3caba906bf83d4d38153812539bdef3af5a4'
 
 _root=$(realpath "$startdir/../..")
 
-# On a tag vX.Y.Z: X.Y.Z, which must be the version of Cargo.toml. Elsewhere, the usual scheme
-# of a VCS package, X.Y.Z.rN.gHASH: N commits after the last release tag (0.0.0 before the
-# first), so pacman orders a dev build after the release it follows and before the next one.
+# The version comes from tools/version.sh, from the commit alone: X.Y.Zbetan, n commits of
+# the history since the last release (0.2.0beta7: pacman puts it before 0.2.0), or plain X.Y.Z
+# on a tag vX.Y.Z, which must be the version of Cargo.toml.
 pkgver() {
   cd "$_root"
-  local described tag count
-  if described=$(git describe --long --tags --abbrev=7 --match 'v[0-9]*' 2>/dev/null); then
-    tag=${described%-*-g*}
-    count=${described#"$tag"-}
-    count=${count%%-*}
-  else
-    tag=v0.0.0
-    count=$(git rev-list --count HEAD)
-  fi
-  if [[ $count == 0 && $tag != v0.0.0 ]]; then
-    local cargo
-    cargo=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-    if [[ ${tag#v} != "$cargo" ]]; then
-      error "tag %s does not match the version of Cargo.toml (%s)" "$tag" "$cargo"
-      return 1
-    fi
-    printf '%s' "${tag#v}"
-  else
-    printf '%s.r%s.g%s' "${tag#v}" "$count" "$(git rev-parse --short=7 HEAD)"
-  fi
+  tools/version.sh pkgver
 }
 
 prepare() {
@@ -133,7 +114,8 @@ build() {
   _cargo_flags
   export CARGO_TARGET_DIR="$srcdir/target"
   export VOCALINE_ENGINE=/usr/lib/vocaline/crispasr/crispasr
-  export VOCALINE_VERSION=$pkgver
+  export VOCALINE_VERSION=$("$_root/tools/version.sh" version)
+  export VOCALINE_COMMIT=$(git -C "$_root" rev-parse --short=7 HEAD)
   cargo build --release --frozen --manifest-path "$_root/Cargo.toml"
 }
 
@@ -143,7 +125,9 @@ check() {
   _cargo_flags
   export CARGO_TARGET_DIR="$srcdir/target"
   export VOCALINE_ENGINE=/usr/lib/vocaline/crispasr/crispasr
-  export VOCALINE_VERSION=$pkgver
+  export VOCALINE_VERSION=$("$_root/tools/version.sh" version)
+  export VOCALINE_COMMIT=$(git -C "$_root" rev-parse --short=7 HEAD)
+  export VOCALINE_REQUIRE_VERCMP=1
   cargo test --release --frozen --manifest-path "$_root/Cargo.toml"
 }
 
