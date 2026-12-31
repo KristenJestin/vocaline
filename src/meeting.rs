@@ -50,10 +50,11 @@
 //!   is written whole, then renamed, then its `.open` removed: a `.pcm` wins over an `.open` of
 //!   the same name. An `.open` a crash left is a piece like a `.pcm`; half a sample at its end is
 //!   dropped.
-//! - A piece is erased once its turn is in the store. A piece whose turn is in the store but that
-//!   a crash left on the disk is the one the store has a turn of, of the same meeting, with its
-//!   voice (none for the microphone of a room) and its `<ms>` as `started_at`: it is not written
-//!   twice. A piece with no word has no turn, and decoding it again writes nothing.
+//! - A piece is written as its turns, all in one transaction, each with its track; the first
+//!   starts at the piece's `<ms>`. A piece is erased once its turns are in the store. A piece
+//!   whose turns are in the store but that a crash left on the disk is the one the store has a
+//!   turn of, of the same meeting and track, that starts at its `<ms>`: it is not written twice.
+//!   A piece with no word has no turn, and decoding it again writes nothing.
 //! - The folder goes with the meeting once everything is written.
 //!
 //! With `[meeting] keep_audio`, the whole sound of each track, as it was heard (pauses and holes
@@ -571,8 +572,7 @@ impl Meetings {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<About>(&bytes).ok());
         let room = about.as_ref().is_some_and(|a| a.room);
-        let voices = voices(&mut store, id, room);
-        let pieces = left_on_disk(&folder, &store, id, &voices);
+        let pieces = left_on_disk(&folder, &store, id);
         let alive = std::fs::read_to_string(folder.join("alive"))
             .ok()
             .and_then(|text| text.trim().parse::<i64>().ok());
@@ -882,7 +882,11 @@ impl Meetings {
             if self.dead() {
                 return;
             }
-            if let Err(e) = store.add_turn(id, &turn) {
+            let added = match piece.what {
+                What::Hole => store.add_turn(id, &turn).map(drop),
+                _ => store.add_turns(id, piece.track.name(), &[turn]).map(drop),
+            };
+            if let Err(e) = added {
                 eprintln!("vocaline: a turn of meeting {id} could not be written: {e}");
                 thread::sleep(RETRY);
                 continue;
@@ -1031,7 +1035,7 @@ fn voices(store: &mut Store, id: i64, room: bool) -> [Option<i64>; 2] {
 
 /// The pieces a daemon that died left on the disk and not written, in the order they began. The
 /// written ones are erased.
-fn left_on_disk(folder: &Path, store: &Store, id: i64, voices: &[Option<i64>; 2]) -> Vec<Waiting> {
+fn left_on_disk(folder: &Path, store: &Store, id: i64) -> Vec<Waiting> {
     let mut left = Vec::new();
     for track in Track::BOTH {
         let Ok(entries) = std::fs::read_dir(folder.join(track.name())) else {
@@ -1059,9 +1063,7 @@ fn left_on_disk(folder: &Path, store: &Store, id: i64, voices: &[Option<i64>; 2]
             };
             // Half a sample at the end of an `.open` is not a sample.
             let samples = std::fs::metadata(&path).map_or(0, |m| m.len() as usize / 2);
-            let written = store
-                .has_turn(id, voices[track.index()], start)
-                .unwrap_or(false);
+            let written = store.has_turn(id, track.name(), start).unwrap_or(false);
             if !seen.insert(start) || samples == 0 || written {
                 let _ = std::fs::remove_file(&path);
                 continue;
