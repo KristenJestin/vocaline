@@ -453,7 +453,9 @@ was cut). Vocaline knows none of those who listen and waits for none; never a wo
 is in an event: a program reads the turns with `vocaline meeting read <n> --after <turn> --json`.
 `MeetingProgressed` comes every 10 minutes (`[meeting] every`, `meeting start --every 5m`,
 `meeting every 5m`: from `1m` to `60m`, or `never`), and only when there is something new.
-`docs/events.md` says the three events and their data, and how to watch them with `dbus-monitor`.
+`vocaline events --json` lists the three events for a program (when each comes, its fields, an
+example), with no daemon needed. `docs/events.md` says them too, and how to watch them with
+`dbus-monitor`.
 
 **The service records, never the command.** `start` hands the order to the daemon and ends: the
 terminal or the script that ran it can be closed, the meeting goes on. The daemon is the one the

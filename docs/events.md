@@ -171,9 +171,14 @@ data.
 
 | Event | Data |
 |---|---|
-| `MeetingStarted` | `meeting`: its number; `title`: the title, null when none was given |
+| `MeetingStarted` | `meeting`: its number; `title`: the title, empty when none was given |
 | `MeetingProgressed` | `meeting`; `first` and `last`: the numbers of the first and the last turn written since the announcement before |
-| `MeetingEnded` | `meeting`; `last`: the number of its last turn; `duration_s`: seconds from its start to its end, pauses included; `cut`: true when the machine or the service stopping ended it |
+| `MeetingEnded` | `meeting`; `last`: the number of its last turn, 0 when it has none; `duration_s`: seconds from its start to its end, pauses included; `cut`: true when the machine or the service stopping ended it |
+
+`vocaline events --json` gives this list to a program: who speaks (`source`), and for each event
+its `name`, `when` it comes, its `data` (each field and what it is) and a real `example`, with the
+same fields and the same types as what is announced. It answers with no daemon running, and before
+Vocaline was ever used.
 
 ```sh
 $ dbus-monitor --session "type='signal',interface='app.vocaline'"

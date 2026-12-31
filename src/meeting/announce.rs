@@ -10,6 +10,9 @@
 //!   with the number of its last turn, which the turns written since the last `MeetingProgressed`
 //!   hang on.
 //!
+//! `described` is the list of these events for a program (`vocaline events --json`): a new one is
+//! described there, and a test holds what is announced to it. bugle is called in one place, `System::emit`.
+//!
 //! What was said is never in an event, but the title a person gave the meeting. A program reads
 //! the turns with `vocaline meeting read`.
 //!
@@ -44,7 +47,7 @@ pub trait Bugle: Send + Sync {
     fn emit(&self, name: &str, data: &Value) -> Result<(), String>;
 }
 
-/// bugle, on the session bus. Nobody listening is not an error.
+/// bugle, on the session bus: the only place that calls it. Nobody listening is not an error.
 pub struct System;
 
 impl Bugle for System {
@@ -128,7 +131,8 @@ impl<'de> Deserialize<'de> for Every {
 pub enum Announcement {
     Started {
         meeting: i64,
-        title: Option<String>,
+        /// Empty when none was given: a field keeps one type.
+        title: String,
     },
     Progressed {
         meeting: i64,
@@ -169,6 +173,99 @@ impl Announcement {
                 cut,
             } => json!({ "meeting": meeting, "last": last, "duration_s": duration_s, "cut": cut }),
         }
+    }
+}
+
+impl Announcement {
+    /// One of each, as a meeting really tells them.
+    fn examples() -> Vec<Announcement> {
+        vec![
+            Announcement::Started {
+                meeting: 12,
+                title: "Budget review".into(),
+            },
+            Announcement::Progressed {
+                meeting: 12,
+                first: 45,
+                last: 61,
+            },
+            Announcement::Ended {
+                meeting: 12,
+                last: 128,
+                duration_s: 3720,
+                cut: false,
+            },
+        ]
+    }
+
+    /// When it comes, and what each of its fields is.
+    fn explained(&self) -> (&'static str, Value) {
+        match self {
+            Announcement::Started { .. } => (
+                "A meeting has just started to be recorded.",
+                json!({
+                    "meeting": "the number of the meeting",
+                    "title": "the title given to the meeting, empty when there is none",
+                }),
+            ),
+            Announcement::Progressed { .. } => (
+                "New lines of the meeting are written; every 10 minutes unless another pace is \
+                 set, and only when there are some.",
+                json!({
+                    "meeting": "the number of the meeting",
+                    "first": "the number of the first line written since the last announcement",
+                    "last": "the number of the last line written",
+                }),
+            ),
+            Announcement::Ended { .. } => (
+                "The meeting is over and everything said is written.",
+                json!({
+                    "meeting": "the number of the meeting",
+                    "last": "the number of the last line written, 0 when there is none",
+                    "duration_s": "seconds from the start to the end, pauses included",
+                    "cut": "true when the machine or the service stopping ended the meeting",
+                }),
+            ),
+        }
+    }
+}
+
+/// Everything Vocaline announces, for a program that wants to know before it listens.
+#[derive(Debug, Serialize)]
+pub struct Described {
+    source: &'static str,
+    title: &'static str,
+    pub events: Vec<Event>,
+    /// The command that gives what an event does not say.
+    more: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Event {
+    pub name: &'static str,
+    when: &'static str,
+    data: Value,
+    example: Value,
+}
+
+/// The list of `vocaline events --json`: it needs no daemon and no file.
+pub fn described() -> Described {
+    Described {
+        source: SOURCE,
+        title: "Vocaline",
+        events: Announcement::examples()
+            .iter()
+            .map(|event| {
+                let (when, data) = event.explained();
+                Event {
+                    name: event.name(),
+                    when,
+                    data,
+                    example: event.data(),
+                }
+            })
+            .collect(),
+        more: "vocaline meeting read <id>",
     }
 }
 
@@ -266,7 +363,7 @@ impl Shared {
         self.announce(
             Announcement::Started {
                 meeting: going.id,
-                title: (!going.title.is_empty()).then(|| going.title.clone()),
+                title: going.title.clone(),
             },
             None,
         );

@@ -1,7 +1,7 @@
 // What a meeting announces with bugle (`docs/events.md`): the three events, on a fake bus. No test
 // touches a session bus.
 
-use super::super::announce::Bugle;
+use super::super::announce::{Bugle, described};
 use super::*;
 use serde_json::{Value, json};
 
@@ -61,6 +61,8 @@ impl FakeBus {
 impl Bugle for FakeBus {
     fn emit(&self, name: &str, data: &Value) -> Result<(), String> {
         self.tried.fetch_add(1, Ordering::SeqCst);
+        // On the thread that announces: a test that waits for the event then says it never came.
+        as_described(name, data).unwrap();
         if !self.up.load(Ordering::SeqCst) {
             return Err("no session bus".into());
         }
@@ -84,6 +86,43 @@ impl Bugle for FakeBus {
         }
         self.sent.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+/// Whether an event is in the list of `vocaline events --json`, with the fields and the types of
+/// its example.
+fn as_described(name: &str, data: &Value) -> Result<(), String> {
+    let list = serde_json::to_value(described()).unwrap();
+    let event = list["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["name"] == name)
+        .ok_or_else(|| format!("{name} is not in the list"))?;
+    let types = |data: &Value| -> Vec<(String, &'static str)> {
+        let fields = data.as_object().unwrap();
+        let mut types: Vec<_> = fields
+            .iter()
+            .map(|(field, value)| {
+                let kind = match value {
+                    Value::Null => "null",
+                    Value::Bool(_) => "true or false",
+                    Value::Number(_) => "number",
+                    Value::String(_) => "text",
+                    Value::Array(_) => "list",
+                    Value::Object(_) => "object",
+                };
+                (field.clone(), kind)
+            })
+            .collect();
+        types.sort();
+        types
+    };
+    let (told, example) = (types(data), types(&event["example"]));
+    if told == example {
+        Ok(())
+    } else {
+        Err(format!("{name} has {told:?}, its example {example:?}"))
     }
 }
 
@@ -169,7 +208,7 @@ fn a_meeting_announces_its_start_its_progress_and_its_end_with_their_data() {
 }
 
 #[test]
-fn a_meeting_with_no_title_is_announced_with_a_null_title() {
+fn a_meeting_with_no_title_is_announced_with_an_empty_title() {
     let (desk, bus) = announcing("announce-untitled", Every::Never);
     let id = desk.meetings.start("", false).unwrap().meeting;
     bus.wait_for(1);
@@ -177,7 +216,7 @@ fn a_meeting_with_no_title_is_announced_with_a_null_title() {
         bus.events(),
         [(
             "MeetingStarted".into(),
-            json!({ "meeting": id, "title": null })
+            json!({ "meeting": id, "title": "" })
         )]
     );
     desk.finish();
@@ -642,5 +681,77 @@ fn a_pace_is_written_as_it_is_read() {
             serde_json::from_str::<Every>(&format!("{text:?}")).unwrap(),
             every
         );
+    }
+}
+
+#[test]
+fn every_event_announced_is_in_the_list_with_the_fields_and_the_types_of_its_example() {
+    let mut told = Vec::new();
+    // With a title and turns, then with no title and nothing said: what can be missing is.
+    for (title, words) in [("Planning", Some("alpha")), ("", None)] {
+        let (desk, bus) = announcing(&format!("described-{title}"), Every::Minutes(10));
+        let id = desk.meetings.start(title, false).unwrap().meeting;
+        if let Some(words) = words {
+            say(&desk, id, words, 1);
+            advance(&desk, 10);
+            bus.wait_for(2);
+        }
+        desk.finish();
+        bus.wait_for(if words.is_some() { 3 } else { 2 });
+        told.extend(bus.events());
+    }
+    for (name, data) in &told {
+        as_described(name, data).unwrap();
+    }
+
+    // And the list holds nothing that is not announced.
+    let mut told: Vec<&str> = told.iter().map(|(name, _)| name.as_str()).collect();
+    told.sort();
+    told.dedup();
+    let mut listed: Vec<&str> = described().events.iter().map(|event| event.name).collect();
+    listed.sort();
+    assert_eq!(told, listed);
+}
+
+#[test]
+fn an_event_that_is_not_as_described_is_seen() {
+    let right = json!({ "meeting": 1, "first": 1, "last": 2 });
+    assert_eq!(as_described("MeetingProgressed", &right), Ok(()));
+    for (name, data) in [
+        ("MeetingForgotten", right.clone()),
+        ("MeetingProgressed", json!({ "meeting": 1, "first": 1 })),
+        (
+            "MeetingProgressed",
+            json!({ "meeting": 1, "first": 1, "last": "2" }),
+        ),
+        (
+            "MeetingProgressed",
+            json!({ "meeting": 1, "first": 1, "last": 2, "more": 3 }),
+        ),
+        ("MeetingStarted", json!({ "meeting": 1, "title": null })),
+    ] {
+        assert!(as_described(name, &data).is_err(), "{name} {data}");
+    }
+}
+
+#[test]
+fn the_list_says_who_speaks_and_describes_every_field_of_every_event() {
+    let list = serde_json::to_value(described()).unwrap();
+    assert_eq!(list["source"], "app.vocaline");
+    assert_eq!(list["title"], "Vocaline");
+    assert_eq!(list["more"], "vocaline meeting read <id>");
+    assert_eq!(list.as_object().unwrap().len(), 4);
+    for event in list["events"].as_array().unwrap() {
+        assert_eq!(event.as_object().unwrap().len(), 4, "{event}");
+        assert!(!event["when"].as_str().unwrap().is_empty(), "{event}");
+        let fields = |of: &str| -> Vec<String> {
+            let mut fields: Vec<_> = event[of].as_object().unwrap().keys().cloned().collect();
+            fields.sort();
+            fields
+        };
+        assert_eq!(fields("data"), fields("example"), "{event}");
+        for what in event["data"].as_object().unwrap().values() {
+            assert!(!what.as_str().unwrap().is_empty(), "{event}");
+        }
     }
 }
