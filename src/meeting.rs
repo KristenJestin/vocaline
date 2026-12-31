@@ -659,36 +659,37 @@ impl Meetings {
     }
 
     pub fn stop(&self) -> Result<Report, String> {
-        let id = {
-            let mut going = self.shared.going.lock().unwrap();
-            let going = going.as_mut().ok_or(NO_MEETING)?;
-            let now = self.shared.ports.clock.now();
-            match going.status {
-                Status::Recording | Status::Paused => {
-                    let mut store = self.shared.store()?;
-                    write_pause(&mut store, going, now)?;
-                    store
-                        .set_status(going.id, Status::Finishing)
-                        .map_err(|e| e.to_string())?;
-                    going.run.store(false, Ordering::SeqCst);
-                    going.status = Status::Finishing;
-                    going.about.stopped_at = Some(now);
-                    going.save();
-                    going.clear_tracks();
-                    self.shared.tell(going.seen());
-                    self.shared.changed.notify_all();
-                }
-                _ => {}
+        let mut going = self.shared.going.lock().unwrap();
+        let going = going.as_mut().ok_or(NO_MEETING)?;
+        let now = self.shared.ports.clock.now();
+        match going.status {
+            Status::Recording | Status::Paused => {
+                let mut store = self.shared.store()?;
+                write_pause(&mut store, going, now)?;
+                store
+                    .set_status(going.id, Status::Finishing)
+                    .map_err(|e| e.to_string())?;
+                going.run.store(false, Ordering::SeqCst);
+                going.status = Status::Finishing;
+                going.about.stopped_at = Some(now);
+                going.save();
+                going.clear_tracks();
+                self.shared.tell(going.seen());
+                self.shared.changed.notify_all();
             }
-            going.id
-        };
-        self.report(id)
+            _ => {}
+        }
+        // Before the lock is let go: with nothing left to write, the meeting is over at once.
+        self.report_of(going.id, Some(going))
     }
 
     /// The meeting going on, none when there is none.
     pub fn status(&self) -> Result<Option<Report>, String> {
-        let id = self.shared.going.lock().unwrap().as_ref().map(|g| g.id);
-        id.map(|id| self.report(id)).transpose()
+        let going = self.shared.going.lock().unwrap();
+        going
+            .as_ref()
+            .map(|g| self.report_of(g.id, Some(g)))
+            .transpose()
     }
 
     /// Sends every change of the meeting, and every problem, to `tell` as an event, in the
@@ -832,19 +833,20 @@ impl Meetings {
     }
 
     fn report(&self, id: i64) -> Result<Report, String> {
+        let going = self.shared.going.lock().unwrap();
+        self.report_of(id, going.as_ref().filter(|g| g.id == id))
+    }
+
+    /// Under the lock of the meeting, `going`: the end of a meeting is written under it too, so
+    /// what the store says and what the daemon knows are of the same moment.
+    fn report_of(&self, id: i64, going: Option<&Going>) -> Result<Report, String> {
         let store = self.shared.store()?;
         let meeting = store
             .meeting(id)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| format!("there is no meeting {id}"))?;
-        let (behind, voices_off, problems, every) = self
-            .shared
-            .going
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|g| g.id == id)
-            .map_or((0, None, Vec::new(), None), |g| {
+        let (behind, voices_off, problems, every) =
+            going.map_or((0, None, Vec::new(), None), |g| {
                 let behind = g
                     .waiting
                     .iter()
