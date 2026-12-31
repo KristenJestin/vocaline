@@ -7,6 +7,16 @@ Work in progress: see the issues. Agents read `AGENTS.md`.
 
 ## Installing it (Arch Linux)
 
+```sh
+curl -fsSL https://raw.githubusercontent.com/KristenJestin/vocaline/dev/install.sh | sh                 # the latest stable release
+curl -fsSL https://raw.githubusercontent.com/KristenJestin/vocaline/dev/install.sh | sh -s -- --beta    # the latest beta
+```
+
+Run it as yourself, in a terminal. It downloads the package of that release, checks it against the
+sha256 GitHub publishes, installs it with `sudo pacman -U` (which asks for your password and the
+confirmation), downloads the models and starts the service. Run again, it does no harm: it hands
+over to `vocaline update` (below), which is the command to use from then on.
+
 CI builds the package. Every change that lands in `dev` publishes a beta of its own, a
 pre-release that is never replaced: `v0.2.0-beta.7`, with the package as its file. The `N` is
 the number of commits of `dev` since the last stable release: the same commit has the same
@@ -17,16 +27,7 @@ together. The ten latest betas are kept. A stable release is a tag `vX.Y.Z` on a
 and `vocaline --version` says the version and the commit: `vocaline 0.2.0-beta.7 (bd549b5)`.
 A build made by hand, outside the package, says `(built by hand)` in place of the commit.
 
-```sh
-gh release list -R KristenJestin/vocaline                                 # the betas and the releases
-gh release download v0.2.0-beta.7 -R KristenJestin/vocaline -p '*.pkg.tar.zst'
-sudo pacman -U vocaline-*.pkg.tar.zst
-```
-
-To go back to a stable release, download its package the same way (`v0.1.2`, say, in place of
-`v0.2.0-beta.7`): a release older than the beta is a downgrade, which `pacman -U` allows.
-
-It installs `vocaline`, a systemd user unit, this documentation, and the engine under
+The package installs `vocaline`, a systemd user unit, this documentation, and the engine under
 `/usr/lib/vocaline/crispasr`: [CrispASR](https://github.com/CrispStrobe/CrispASR) 0.8.61 (MIT),
 built from its source with Vocaline's patch (below), with the CUDA backend and the CPU backends,
 which it loads at run time: the same binary runs on a machine without CUDA. For the `cuda`
@@ -34,7 +35,7 @@ backend, install `cuda` too. The `vulkan` backend is not in it: point `command` 
 Vulkan bundle (below).
 Removing the package leaves only your configuration and your models.
 
-Then, as yourself:
+What the script runs once the package is there, as yourself:
 
 ```sh
 vocaline setup                                   # downloads the models, their size shown first
@@ -94,10 +95,12 @@ and downloads nothing. It goes to the network only when you run it: nothing upda
 
 It never cuts what is going on: while a meeting is recorded, paused or still being written, or a
 dictation is going on, it refuses in one sentence, and looks again after the download, just before
-installing. Once installed, `vocaline.service` is started again if it was running, and left
-stopped if it was not. If a meeting began while pacman waited for your answer, the service is not
-restarted (it keeps running the old version; the command to restart it is printed). When the files
-the engine needs are not all there, it says that `vocaline setup` has something to fetch.
+installing. Once installed, it runs `vocaline setup` of the new version, which downloads the
+models that version needs and you do not have, then `vocaline.service` is started again if it was
+running, and left stopped if it was not. If a meeting began while pacman waited for your answer,
+the service is not restarted (it keeps running the old version; the command to restart it is
+printed). If the setup fails, the version is installed all the same, and it says to run
+`vocaline setup` again.
 
 A Vocaline that the package did not install (built by hand, or run from another path) says it
 cannot be updated this way.

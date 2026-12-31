@@ -6,7 +6,6 @@
 //! its own confirmation. The system around it (GitHub, pacman, systemd, the daemon) is behind
 //! ports, so the logic is tested with fakes.
 
-use crate::config::{Config, Dirs};
 use crate::meeting_cli::Systemd;
 use crate::setup::{self, Fetch};
 use serde::Deserialize;
@@ -442,22 +441,25 @@ impl Unit for Systemd {
     }
 }
 
-/// The files the engine needs that are not on the disk.
-pub trait Models {
-    fn missing(&self) -> Vec<PathBuf>;
+/// `vocaline setup` of the version just installed: only it knows which models it needs.
+pub trait Setup {
+    fn run(&self) -> Result<(), String>;
 }
 
-pub struct ConfigModels(pub Dirs);
+/// The program the package installs, not this process, whose file was replaced.
+pub struct Installed;
 
-impl Models for ConfigModels {
-    fn missing(&self) -> Vec<PathBuf> {
-        let Ok(config) = Config::load(&self.0) else {
-            return Vec::new();
-        };
-        setup::wanted_all(&config.engine, &self.0)
-            .into_iter()
-            .filter(|path| !path.exists())
-            .collect()
+impl Setup for Installed {
+    fn run(&self) -> Result<(), String> {
+        let status = Command::new("/usr/bin/vocaline")
+            .arg("setup")
+            .status()
+            .map_err(|e| format!("it could not be run: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(status.to_string())
+        }
     }
 }
 
@@ -547,7 +549,7 @@ pub struct Ports<'a> {
     pub packages: &'a dyn Packages,
     pub unit: &'a dyn Unit,
     pub daemon: &'a dyn Daemon,
-    pub models: &'a dyn Models,
+    pub setup: &'a dyn Setup,
     /// Whether the command runs in a terminal, where `sudo` and `pacman` can ask.
     pub terminal: bool,
     /// Where the private folder is made.
@@ -628,8 +630,9 @@ pub fn update(request: Request, ports: &Ports, out: &mut impl Write) -> Result<(
     ports.packages.install(&package)?;
     writeln!(out, "done: vocaline {version} is installed").map_err(shown)?;
 
-    // From here on this is the process of the version that was replaced: it asks nothing of
-    // the new binary.
+    // Before the restart, so the daemon starts with every file it needs. A failure does not
+    // undo the update: it is said last, once the service is seen to.
+    let set_up = ports.setup.run();
     if was_running {
         // Pacman waited for an answer, perhaps for long.
         match ports.daemon.busy() {
@@ -654,16 +657,9 @@ pub fn update(request: Request, ports: &Ports, out: &mut impl Write) -> Result<(
     } else {
         writeln!(out, "vocaline.service was not running: left so").map_err(shown)?;
     }
-    let missing = ports.models.missing();
-    if !missing.is_empty() {
-        writeln!(
-            out,
-            "{} file(s) to fetch: run `vocaline setup`, which shows what it fetches first",
-            missing.len()
-        )
-        .map_err(shown)?;
-    }
-    Ok(())
+    set_up.map_err(|e| {
+        format!("vocaline {version} is installed, but `vocaline setup` failed ({e}): run it again")
+    })
 }
 
 #[cfg(test)]

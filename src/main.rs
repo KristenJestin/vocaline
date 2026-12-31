@@ -103,7 +103,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 packages: &update::Pacman,
                 unit: &meeting_cli::Systemd,
                 daemon: &update::Socket(dirs.socket()),
-                models: &update::ConfigModels(dirs.clone()),
+                setup: &update::Installed,
                 // `sudo` and `pacman` ask on the terminal: stdin tells whether there is one.
                 terminal: std::io::stdin().is_terminal(),
                 scratch: &std::env::temp_dir(),
