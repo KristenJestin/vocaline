@@ -1,8 +1,8 @@
-//! `vocaline setup`: downloads the model and the VAD model the configuration names, so the
-//! package carries none of them. Only files Vocaline knows are fetched: their size and checksum
+//! `vocaline setup`: downloads the model and the VAD model the configuration names, and the
+//! model that tells the voices of a meeting apart, so the package carries none of them. Only files Vocaline knows are fetched: their size and checksum
 //! are written here, so a truncated or replaced file is refused instead of loaded.
 
-use crate::config::{Config, Dirs, EngineConfig};
+use crate::config::{Config, Dirs, EngineConfig, VOICE_MODEL};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -43,6 +43,14 @@ pub const CATALOGUE: &[Known] = &[
         url: "https://huggingface.co/cstr/canary-1b-v2-GGUF/resolve/main/canary-1b-v2-q8_0.gguf",
         size: 1_049_050_784,
         sha256: "81421a82cdcb23746f6c3e8c2859094f7e8c27dd8ba77d4b8f8440395fbc7c7a",
+    },
+    // NVIDIA's, under the OpenMDW 1.1 licence: anyone may download and use it, nothing to
+    // accept first (https://openmdw.ai/license/1-1/).
+    Known {
+        name: VOICE_MODEL,
+        url: "https://huggingface.co/nvidia/Nemotron-3-Diarization/resolve/main/Nemotron-3-Diarization.q8_0.gguf",
+        size: 107_012_128,
+        sha256: "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1",
     },
     Known {
         name: "ggml-silero-v6.2.0.bin",
@@ -159,6 +167,13 @@ pub fn wanted(engine: &EngineConfig) -> Vec<PathBuf> {
     if engine.vad_model != "auto" {
         files.push(PathBuf::from(&engine.vad_model));
     }
+    files
+}
+
+/// The files `vocaline setup` fetches: the engine's, and the voices' of a meeting.
+pub fn wanted_all(engine: &EngineConfig, dirs: &Dirs) -> Vec<PathBuf> {
+    let mut files = wanted(engine);
+    files.push(dirs.voice_model());
     files
 }
 
@@ -390,6 +405,27 @@ mod tests {
             let known = CATALOGUE.iter().find(|k| k.name == name);
             assert!(known.is_some_and(|k| k.url.ends_with(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn setup_fetches_the_voice_model_beside_the_others_checked_by_its_checksum() {
+        let dirs = dirs_in("voices");
+        let engine = EngineConfig {
+            model: "/m/model.gguf".into(),
+            vad_model: "auto".into(),
+            ..EngineConfig::default()
+        };
+        let models = dirs.data.join("models");
+        assert_eq!(
+            wanted_all(&engine, &dirs),
+            [
+                PathBuf::from("/m/model.gguf"),
+                models.join("Nemotron-3-Diarization.q8_0.gguf")
+            ]
+        );
+        let known = CATALOGUE.iter().find(|k| k.name == VOICE_MODEL).unwrap();
+        assert!(known.url.ends_with(VOICE_MODEL), "{}", known.url);
+        assert_eq!(known.sha256.len(), 64);
     }
 
     struct FakeGpu(bool);
