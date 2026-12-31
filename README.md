@@ -64,6 +64,36 @@ user manager must have `WAYLAND_DISPLAY` and `HYPRLAND_INSTANCE_SIGNATURE` in it
 (`uwsm` does it; otherwise `systemctl --user import-environment WAYLAND_DISPLAY
 HYPRLAND_INSTANCE_SIGNATURE` at login).
 
+## Updating it
+
+`vocaline update` moves the installed package to a release of GitHub, forward or back:
+
+```sh
+vocaline update              # the latest of what is installed: a beta stays on the betas
+vocaline update --beta       # the latest beta (or the latest stable release, if it is above it)
+vocaline update --stable     # the latest stable release, even when it is older than what is installed
+vocaline update --version 0.2.0-beta.7
+```
+
+It reads the releases from GitHub's public API (no token), says what is installed and what it
+will install, downloads the package into a private folder, checks it against the sha256 GitHub
+publishes (a package without one is refused), then runs `sudo pacman -U` on that file in your
+terminal: `sudo` and pacman ask their own questions, and pacman asks you to confirm. Without a
+terminal it installs nothing and prints the command to run in one. The folder is removed when it
+ends, whatever the way. If what is installed is already what it would install, or is above the
+latest release (`update` and `--beta` never go back, `--stable` and `--version` do), it says so
+and downloads nothing. It goes to the network only when you run it: nothing updates by itself.
+
+It never cuts what is going on: while a meeting is recorded, paused or still being written, or a
+dictation is going on, it refuses in one sentence, and looks again after the download, just before
+installing. Once installed, `vocaline.service` is started again if it was running, and left
+stopped if it was not. If a meeting began while pacman waited for your answer, the service is not
+restarted (it keeps running the old version; the command to restart it is printed). When the files
+the engine needs are not all there, it says that `vocaline setup` has something to fetch.
+
+A Vocaline that the package did not install (built by hand, or run from another path) says it
+cannot be updated this way.
+
 ## Choosing a model
 
 Parakeet guesses the language by itself and ignores `language`: a short phrase can come out
