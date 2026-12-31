@@ -62,8 +62,11 @@ prints it, or an error:
 {"error":"meeting 12 is going on"}
 ```
 
-`status` is `recording`, `paused` or `finishing` (stopped, the rest being written); a meeting
-that is over is no longer the daemon's, it is read from the store. `title` is null when none was
+`status` is `recording`, `paused` or `finishing` (stopped, or cut, the rest being written); a
+meeting that is over is no longer the daemon's, it is read from the store, `done` or `cut` (the
+machine or the service stopped and it could not be taken up). While one is `finishing`, `meeting
+start` answers `{"error":"meeting 12 is finishing: a new one can start once what it recorded is
+written"}`. `title` is null when none was
 given; `last` is the number of the last turn written (0 before the first); `behind_s` the seconds
 of sound heard and not yet written. `meeting start` asks nobody whether the people recorded were
 told: the command line does, before it sends it. A meeting changes nothing in the event stream.
