@@ -852,6 +852,10 @@ impl Meetings {
                                 if count_words(&text) == 0 && pcm.len() >= LONG_PIECE {
                                     if !fresh && since_boot >= engine.believe_empty_until {
                                         // The engine may have gone wrong, not the piece.
+                                        eprintln!(
+                                            "vocaline: a long piece of meeting {id} came back \
+                                             with no word, it is tried on a fresh engine"
+                                        );
                                         engine.server = None;
                                         emptied = true;
                                         continue;
