@@ -28,10 +28,65 @@ use std::time::Duration;
 /// gets an error for it.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The schema, one entry per version: the version of a file is how many were run on it
-/// (`user_version`). A change to the schema is a new entry at the end, never an edit.
-const MIGRATIONS: &[&str] = &[
-    "
+/// A change of the schema.
+#[derive(Debug, Clone, Copy)]
+struct Change {
+    sql: &'static str,
+    /// It does not only add: it removes or renames something, or adds what an earlier version
+    /// cannot write around. An earlier version then refuses the file.
+    breaking: bool,
+}
+
+impl Change {
+    /// A change that only adds.
+    const fn adds(sql: &'static str) -> Change {
+        Change {
+            sql,
+            breaking: false,
+        }
+    }
+}
+
+/// What a file says of its schema, kept in `user_version`: the low 16 bits count the changes run
+/// on it, the bits above are the least number of changes a version must know to open it.
+///
+/// The second number is 0 while every change only added, so the file has the number it would
+/// have had with a count alone. A version that finds a file with more changes than it knows
+/// opens it as it is, and never writes either number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Version {
+    changes: i64,
+    needs: i64,
+}
+
+impl Version {
+    fn unpack(user_version: i64) -> Version {
+        Version {
+            changes: user_version & 0xFFFF,
+            needs: user_version >> 16,
+        }
+    }
+
+    fn pack(self) -> i64 {
+        (self.needs << 16) | self.changes
+    }
+}
+
+/// The schema, one entry per change: a file has had as many run on it as its version says. A
+/// change to the schema is a new entry at the end, never an edit.
+///
+/// **A change only adds**: a table, or a column that may be empty or has a default. It removes
+/// and renames nothing, and it adds no value to a column that lists them (`status`, `kind`),
+/// which would be a new `CHECK`. An earlier version then goes on reading and writing a file a
+/// newer one has changed, and leaves what it added. So every query names its columns.
+///
+/// A change that cannot be like that is marked `breaking`: the file then says that no version
+/// that does not know it may open it, and the version that does not know it refuses the file
+/// in a sentence, without touching it. Such a change is a decision of its own, never an
+/// accident of a feature.
+const MIGRATIONS: &[Change] = &[
+    Change::adds(
+        "
     CREATE TABLE meeting (
         -- AUTOINCREMENT: a number is never given again, even after a deletion.
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -69,11 +124,14 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (meeting_id, n)
     ) WITHOUT ROWID;
 ",
-    "
+    ),
+    Change::adds(
+        "
     -- The track a piece of speech was heard on (`mic`, `computer`): one piece may now be
     -- written as several turns of several voices. None for a pause or a gap.
     ALTER TABLE turn ADD COLUMN track TEXT;
 ",
+    ),
 ];
 
 /// What is wrong, in a sentence that is good to show as it is.
@@ -81,9 +139,9 @@ const MIGRATIONS: &[&str] = &[
 pub enum Error {
     Sqlite(rusqlite::Error),
     Io(io::Error),
-    /// The file was made by a newer Vocaline.
+    /// The file was changed by a newer Vocaline in a way this one cannot read around.
     Newer {
-        found: i64,
+        needs: i64,
         known: i64,
     },
     /// A meeting goes on: only one at a time, and a meeting that goes on is not deleted.
@@ -103,10 +161,10 @@ impl fmt::Display for Error {
         match self {
             Error::Sqlite(e) => write!(f, "the meetings file failed: {e}"),
             Error::Io(e) => write!(f, "the meetings file cannot be opened: {e}"),
-            Error::Newer { found, known } => write!(
+            Error::Newer { needs, known } => write!(
                 f,
-                "the meetings file was made by a newer Vocaline (schema {found}, this one knows \
-                 {known}): update Vocaline to use it"
+                "the meetings file was changed by a newer Vocaline (it needs schema {needs}, this \
+                 one knows {known}): update Vocaline to use it"
             ),
             Error::MeetingGoing(id) => write!(f, "meeting {id} is going on"),
             Error::NoMeeting(id) => write!(f, "there is no meeting {id}"),
@@ -303,12 +361,13 @@ fn meeting_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Meeting> {
 
 impl Store {
     /// Opens the store, making it (private to its owner) if it does not exist, and bringing it
-    /// up to date if it is older. A newer one is refused.
+    /// up to date if it is older. A newer one is opened as it is, unless it was changed in a way
+    /// this version cannot read around: it is then refused.
     pub fn open(path: &Path) -> Result<Store, Error> {
         Store::open_with(path, MIGRATIONS)
     }
 
-    fn open_with(path: &Path, steps: &[&str]) -> Result<Store, Error> {
+    fn open_with(path: &Path, steps: &[Change]) -> Result<Store, Error> {
         if let Some(folder) = path.parent() {
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -336,28 +395,46 @@ impl Store {
         Ok(store)
     }
 
-    fn migrate(&mut self, steps: &[&str]) -> Result<(), Error> {
+    fn migrate(&mut self, steps: &[Change]) -> Result<(), Error> {
         let known = steps.len() as i64;
-        let version = |connection: &Connection| -> rusqlite::Result<i64> {
-            connection.pragma_query_value(None, "user_version", |row| row.get(0))
+        let version = |connection: &Connection| -> rusqlite::Result<Version> {
+            Ok(Version::unpack(connection.pragma_query_value(
+                None,
+                "user_version",
+                |row| row.get(0),
+            )?))
+        };
+        let refused = |found: Version| Error::Newer {
+            needs: found.needs,
+            known,
         };
         let found = version(&self.connection)?;
-        if found > known {
-            return Err(Error::Newer { found, known });
+        if found.needs > known {
+            return Err(refused(found));
         }
-        if found == known {
+        if found.changes >= known {
             return Ok(());
         }
         let tx = self.write()?;
         // Another program may have done it while this one waited for the lock.
         let found = version(&tx)?;
-        if found > known {
-            return Err(Error::Newer { found, known });
+        if found.needs > known {
+            return Err(refused(found));
         }
-        for step in &steps[found as usize..] {
-            tx.execute_batch(step)?;
+        if found.changes >= known {
+            return Ok(());
         }
-        tx.pragma_update(None, "user_version", known)?;
+        let mut now = Version {
+            changes: known,
+            ..found
+        };
+        for (n, step) in (found.changes..).zip(&steps[found.changes as usize..]) {
+            tx.execute_batch(step.sql)?;
+            if step.breaking {
+                now.needs = n + 1;
+            }
+        }
+        tx.pragma_update(None, "user_version", now.pack())?;
         Ok(tx.commit()?)
     }
 

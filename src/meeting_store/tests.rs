@@ -734,7 +734,10 @@ fn old_schema(path: &Path) {
 fn an_older_schema_is_brought_up_to_date_when_it_is_opened() {
     let path = file("older");
     old_schema(&path);
-    let steps = [MIGRATIONS[0], "ALTER TABLE meeting ADD COLUMN note TEXT"];
+    let steps = [
+        MIGRATIONS[0],
+        adds("ALTER TABLE meeting ADD COLUMN note TEXT"),
+    ];
     let store = Store::open_with(&path, &steps).unwrap();
     let version: i64 = store
         .connection
@@ -754,7 +757,10 @@ fn an_older_schema_is_brought_up_to_date_when_it_is_opened() {
 #[test]
 fn an_older_schema_is_not_brought_up_to_date_twice() {
     let path = file("older-twice");
-    let steps = [MIGRATIONS[0], "ALTER TABLE meeting ADD COLUMN note TEXT"];
+    let steps = [
+        MIGRATIONS[0],
+        adds("ALTER TABLE meeting ADD COLUMN note TEXT"),
+    ];
     drop(Store::open_with(&path, &steps).unwrap());
     // A second run of the ALTER would fail: duplicate column.
     assert!(Store::open_with(&path, &steps).is_ok());
@@ -765,14 +771,318 @@ fn a_newer_schema_is_refused_with_a_sentence() {
     let path = file("newer");
     drop(Store::open(&path).unwrap());
     let connection = rusqlite::Connection::open(&path).unwrap();
-    connection.pragma_update(None, "user_version", 99).unwrap();
+    // Nobody can open it before change 99, and it has 99 of them.
+    connection
+        .pragma_update(None, "user_version", (99 << 16) | 99)
+        .unwrap();
     drop(connection);
     let error = Store::open(&path).err().expect("refused");
-    assert!(matches!(error, Error::Newer { found: 99, .. }));
+    assert!(matches!(error, Error::Newer { needs: 99, .. }));
     let sentence = error.to_string();
     assert!(sentence.contains("newer"), "{sentence}");
     assert!(sentence.contains("99"), "{sentence}");
     assert!(!sentence.contains('\n'));
+}
+
+/// A change that only adds, as a test writes it.
+fn adds(sql: &'static str) -> Change {
+    Change::adds(sql)
+}
+
+/// A change that removes something, as a test writes it.
+fn breaks(sql: &'static str) -> Change {
+    Change {
+        sql,
+        breaking: true,
+    }
+}
+
+/// What a third change of the schema adds to the two we have: a column and a table.
+const NOTE: Change = Change::adds(
+    "ALTER TABLE turn ADD COLUMN note TEXT;
+     CREATE TABLE tag (id INTEGER PRIMARY KEY, label TEXT NOT NULL);",
+);
+
+fn three() -> [Change; 3] {
+    [MIGRATIONS[0], MIGRATIONS[1], NOTE]
+}
+
+fn raw_version(path: &Path) -> i64 {
+    let connection = rusqlite::Connection::open(path).unwrap();
+    connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap()
+}
+
+/// A file made by the version that has the third change, with a meeting and a turn that has a
+/// note and a tag.
+fn newer_file(name: &str) -> (PathBuf, i64) {
+    let path = file(name);
+    let mut newer = Store::open_with(&path, &three()).unwrap();
+    let meeting = newer.start_meeting("newer", T0).unwrap();
+    newer.add_turns(meeting, "mic", &[say(T0, "Un.")]).unwrap();
+    newer
+        .connection
+        .execute_batch("UPDATE turn SET note = 'kept'; INSERT INTO tag (label) VALUES ('t');")
+        .unwrap();
+    (path, meeting)
+}
+
+#[test]
+fn a_file_with_an_added_column_is_read_and_written_by_an_earlier_version() {
+    let (path, meeting) = newer_file("added-column");
+    let mut earlier = Store::open(&path).unwrap();
+    assert_eq!(all(&earlier, meeting).turns[0].text, "Un.");
+    let written = earlier
+        .add_turns(meeting, "mic", &[say(T0 + 5_000, "Deux.")])
+        .unwrap();
+    assert_eq!(written, [2]);
+    earlier.voice(meeting, 1).unwrap();
+    earlier.name_voice(meeting, 1, "Ana").unwrap();
+    earlier
+        .end_meeting(meeting, T0 + 9_000, Ending::Done)
+        .unwrap();
+    assert_eq!(all(&earlier, meeting).turns.len(), 2);
+    assert_eq!(
+        earlier.meeting(meeting).unwrap().unwrap().status,
+        Status::Done
+    );
+}
+
+#[test]
+fn an_earlier_version_leaves_what_the_newer_one_added() {
+    let (path, meeting) = newer_file("added-kept");
+    let mut earlier = Store::open(&path).unwrap();
+    earlier
+        .add_turns(meeting, "mic", &[say(T0 + 5_000, "Deux.")])
+        .unwrap();
+    drop(earlier);
+    let newer = Store::open_with(&path, &three()).unwrap();
+    let note: Option<String> = newer
+        .connection
+        .query_row("SELECT note FROM turn WHERE n = 1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(note.as_deref(), Some("kept"));
+    let tags: i64 = newer
+        .connection
+        .query_row("SELECT COUNT(*) FROM tag", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tags, 1);
+}
+
+#[test]
+fn the_newer_version_finds_the_turns_written_meanwhile() {
+    let (path, meeting) = newer_file("written-meanwhile");
+    let mut earlier = Store::open(&path).unwrap();
+    earlier
+        .add_turns(meeting, "mic", &[say(T0 + 5_000, "Deux.")])
+        .unwrap();
+    drop(earlier);
+    let newer = Store::open_with(&path, &three()).unwrap();
+    assert_eq!(numbers(&all(&newer, meeting)), [1, 2]);
+    // What the earlier one did not know to write is empty, not wrong.
+    let note: Option<String> = newer
+        .connection
+        .query_row("SELECT note FROM turn WHERE n = 2", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(note, None);
+}
+
+#[test]
+fn an_earlier_version_does_not_lower_the_version_of_the_file() {
+    let (path, _) = newer_file("not-lowered");
+    assert_eq!(raw_version(&path), 3);
+    drop(Store::open(&path).unwrap());
+    assert_eq!(raw_version(&path), 3);
+}
+
+#[test]
+fn an_earlier_version_does_not_run_its_changes_again() {
+    let (path, _) = newer_file("not-run-again");
+    // Its second change would fail on a file that has it already: duplicate column.
+    assert!(Store::open(&path).is_ok());
+    // And neither does the newer one, back.
+    assert!(Store::open_with(&path, &three()).is_ok());
+}
+
+#[test]
+fn the_newer_version_back_runs_only_what_is_missing() {
+    let (path, meeting) = newer_file("only-missing");
+    drop(Store::open(&path).unwrap());
+    let fourth = adds("ALTER TABLE meeting ADD COLUMN note TEXT");
+    let steps = [MIGRATIONS[0], MIGRATIONS[1], NOTE, fourth];
+    // Its third change adds a column the file has: it would fail if it ran again.
+    let newer = Store::open_with(&path, &steps).unwrap();
+    assert_eq!(raw_version(&path), 4);
+    assert_eq!(all(&newer, meeting).turns.len(), 1);
+}
+
+#[test]
+fn a_file_whose_change_breaks_the_rule_is_refused_by_an_earlier_version_and_not_touched() {
+    let path = file("breaking");
+    let steps = [
+        MIGRATIONS[0],
+        MIGRATIONS[1],
+        breaks("ALTER TABLE turn RENAME COLUMN text TO words"),
+    ];
+    drop(Store::open_with(&path, &steps).unwrap());
+    let before = std::fs::read(&path).unwrap();
+    let error = Store::open(&path).err().expect("refused");
+    assert!(matches!(error, Error::Newer { needs: 3, known: 2 }));
+    let sentence = error.to_string();
+    assert!(sentence.contains("newer"), "{sentence}");
+    assert!(sentence.contains('3'), "{sentence}");
+    assert!(!sentence.contains('\n'));
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(raw_version(&path), (3 << 16) | 3);
+    // The version that made the change opens it.
+    assert!(Store::open_with(&path, &steps).is_ok());
+}
+
+#[test]
+fn a_change_that_breaks_the_rule_stays_told_by_the_changes_after_it() {
+    let path = file("breaking-kept");
+    let broken = breaks("ALTER TABLE turn RENAME COLUMN text TO words");
+    let steps = [MIGRATIONS[0], MIGRATIONS[1], broken];
+    drop(Store::open_with(&path, &steps).unwrap());
+    let later = [
+        MIGRATIONS[0],
+        MIGRATIONS[1],
+        broken,
+        adds("ALTER TABLE meeting ADD COLUMN note TEXT"),
+    ];
+    drop(Store::open_with(&path, &later).unwrap());
+    // The version that knows the break still opens it, the one before does not.
+    assert!(Store::open_with(&path, &steps).is_ok());
+    assert!(matches!(
+        Store::open(&path).err().expect("refused"),
+        Error::Newer { needs: 3, known: 2 }
+    ));
+}
+
+#[test]
+fn a_change_that_breaks_the_rule_is_told_when_it_is_run_on_an_older_file() {
+    let path = file("breaking-on-older");
+    old_schema(&path);
+    let steps = [
+        MIGRATIONS[0],
+        breaks("ALTER TABLE meeting ADD COLUMN note TEXT NOT NULL DEFAULT ''"),
+        adds("ALTER TABLE meeting ADD COLUMN other TEXT"),
+    ];
+    drop(Store::open_with(&path, &steps).unwrap());
+    // The file needs the version that knows the break, which is the second.
+    assert_eq!(raw_version(&path), (2 << 16) | 3);
+    assert!(Store::open_with(&path, &steps[..2]).is_ok());
+    assert!(matches!(
+        Store::open_with(&path, &steps[..1]).err().expect("refused"),
+        Error::Newer { needs: 2, known: 1 }
+    ));
+}
+
+#[test]
+fn a_file_with_no_change_that_breaks_the_rule_has_the_number_it_always_had() {
+    let path = file("before-the-rule");
+    drop(Store::open(&path).unwrap());
+    assert_eq!(raw_version(&path), 2);
+}
+
+#[test]
+fn the_daemon_and_the_commands_opening_one_file_at_once_all_get_it() {
+    let path = file("opened-at-once");
+    old_schema(&path);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(6));
+    let threads: Vec<_> = (0..6)
+        .map(|i| {
+            let (path, barrier) = (path.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                // Some are the earlier version, some the newer.
+                let store = if i % 2 == 0 {
+                    Store::open_with(&path, MIGRATIONS)
+                } else {
+                    Store::open_with(&path, &three())
+                };
+                store.map(|_| ()).map_err(|e| e.to_string())
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap().expect("every one opens it");
+    }
+    // The earlier one never lowers it, whoever came first.
+    assert_eq!(raw_version(&path), 3);
+}
+
+#[test]
+fn every_change_of_the_schema_we_have_only_adds() {
+    // Each change is run on what the ones before made, and nothing that was there may be gone
+    // or changed: not a table, not a column, not its kind. What is added to a table that was
+    // there may be left out of a write.
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    let mut before = columns(&connection);
+    for (n, change) in MIGRATIONS.iter().enumerate() {
+        assert!(!change.breaking, "change {n} says it breaks the rule");
+        connection.execute_batch(change.sql).unwrap();
+        let after = columns(&connection);
+        for (table, column, kind, _) in &before {
+            assert!(
+                after
+                    .iter()
+                    .any(|c| (&c.0, &c.1, &c.2) == (table, column, kind)),
+                "change {n} removed or changed {table}.{column}"
+            );
+        }
+        for (table, column, _, may_be_left_out) in &after {
+            let was_there = before.iter().any(|c| (&c.0, &c.1) == (table, column));
+            let table_was_there = before.iter().any(|c| &c.0 == table);
+            assert!(
+                was_there || *may_be_left_out || !table_was_there,
+                "change {n} adds {table}.{column}, which cannot be left out"
+            );
+        }
+        before = after;
+    }
+}
+
+/// Every column of every table: its table, name, kind, and whether a write may leave it out
+/// (it may be empty, or has a default).
+fn columns(connection: &rusqlite::Connection) -> Vec<(String, String, String, bool)> {
+    connection
+        .prepare(
+            "SELECT m.name, c.name, c.type, c.\"notnull\" = 0 OR c.dflt_value IS NOT NULL
+             FROM sqlite_master m, pragma_table_info(m.name) c
+             WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%'",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn every_reader_and_writer_of_the_store_names_its_columns() {
+    // An earlier version must go on working on a file that has columns it does not know, so
+    // nothing may read or write "every column".
+    let source = include_str!("../meeting_store.rs");
+    let star = ["SELECT", " *"].concat();
+    assert!(!source.contains(&star), "a SELECT of every column");
+    assert!(!source.contains(".*"), "a table.* in a SELECT");
+    assert!(!source.contains("RETURNING *"));
+    let insert = ["INS", "ERT "].concat();
+    for (at, _) in source.match_indices(&insert) {
+        let table = source[at..]
+            .split_whitespace()
+            .skip_while(|word| *word != "INTO")
+            .nth(2)
+            .expect("an insert names its table");
+        assert!(
+            table.starts_with('('),
+            "an insert without its columns: {table}"
+        );
+    }
 }
 
 #[test]
