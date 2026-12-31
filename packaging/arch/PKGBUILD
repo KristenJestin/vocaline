@@ -113,6 +113,12 @@ _build_crispasr() {
   cmake --build "$srcdir/crispasr-build" --target crispasr-cli test-stream-finalize
 }
 
+# makepkg's LTO flags make the C of a crate (the SQLite of rusqlite) GCC bytecode, which Rust's
+# linker cannot read: fat objects hold the machine code too.
+_cargo_flags() {
+  export CFLAGS+=' -ffat-lto-objects'
+}
+
 build() {
   # Compiling CrispASR's CUDA kernels takes hours: CI keeps the bin/ it built, keyed on what
   # it is built from (.github/workflows/package.yml), and hands it back here when none of that
@@ -124,6 +130,7 @@ build() {
     _build_crispasr
   fi
 
+  _cargo_flags
   export CARGO_TARGET_DIR="$srcdir/target"
   export VOCALINE_ENGINE=/usr/lib/vocaline/crispasr/crispasr
   export VOCALINE_VERSION=$pkgver
@@ -133,6 +140,7 @@ build() {
 check() {
   "$srcdir/crispasr-build/bin/test-stream-finalize"
 
+  _cargo_flags
   export CARGO_TARGET_DIR="$srcdir/target"
   export VOCALINE_ENGINE=/usr/lib/vocaline/crispasr/crispasr
   export VOCALINE_VERSION=$pkgver
