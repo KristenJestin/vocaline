@@ -9,6 +9,7 @@ use crate::audio::{Capture, Microphone, SAMPLE_RATE, rms};
 use crate::engine::{Engine, EngineEvent, EngineInput, Failure};
 use crate::events::{Event, State, VERSION};
 use crate::media::Pauser;
+use crate::meeting::Meetings;
 use crate::output::Paste;
 use crate::phrases::{self, Fillers};
 use crate::rules::{self, Rule};
@@ -144,6 +145,9 @@ enum Message {
 #[derive(Clone)]
 pub struct Handle {
     messages: mpsc::Sender<Message>,
+    /// The state of the dictation, for a meeting, which steps aside while one runs.
+    state: Arc<Mutex<State>>,
+    meetings: Option<Meetings>,
 }
 
 impl Handle {
@@ -167,6 +171,19 @@ impl Handle {
     /// Sends the event stream to `watcher`, from a hello and the current state on.
     pub fn watch(&self, watcher: Box<dyn Write + Send>) {
         let _ = self.messages.send(Message::Watch(watcher));
+    }
+
+    /// The state of the dictation, as it changes.
+    pub fn state(&self) -> Arc<Mutex<State>> {
+        Arc::clone(&self.state)
+    }
+
+    /// The meetings the socket's `meeting …` commands go to.
+    pub fn with_meetings(self, meetings: Meetings) -> Handle {
+        Handle {
+            meetings: Some(meetings),
+            ..self
+        }
     }
 }
 
@@ -220,7 +237,9 @@ pub fn spawn_recording(
     media: Option<Pauser>,
 ) -> Handle {
     let (messages, inbox) = mpsc::channel();
+    let shared_state = Arc::new(Mutex::new(State::Idle));
     let mut core = Core {
+        shared_state: Arc::clone(&shared_state),
         mic,
         engine,
         messages: messages.clone(),
@@ -256,7 +275,11 @@ pub fn spawn_recording(
             core.handle(message);
         }
     });
-    Handle { messages }
+    Handle {
+        messages,
+        state: shared_state,
+        meetings: None,
+    }
 }
 
 struct Core {
@@ -265,6 +288,8 @@ struct Core {
     messages: mpsc::Sender<Message>,
     bus: Arc<Bus>,
     state: State,
+    /// `state`, for a meeting to read from its own threads.
+    shared_state: Arc<Mutex<State>>,
     /// Numbers the dictations, so a late event of an ended one is not taken for the current.
     dictation: u64,
     /// Tells the pump of the current dictation to close the microphone.
@@ -717,6 +742,7 @@ impl Core {
                 media.resume();
             }
             self.state = state;
+            *self.shared_state.lock().unwrap() = state;
             self.bus.publish(&Event::State { state });
         }
     }
@@ -850,6 +876,14 @@ fn client(stream: UnixStream, daemon: Handle) {
         return;
     }
     let word = line.trim();
+    if let Some(command) = word.strip_prefix("meeting ") {
+        let answer = match &daemon.meetings {
+            Some(meetings) => meetings.answer(command),
+            None => serde_json::json!({ "error": "this daemon records no meeting" }).to_string(),
+        };
+        let _ = (&stream).write_all(format!("{answer}\n").as_bytes());
+        return;
+    }
     if word == "last" {
         let answer = Answer {
             state: None,

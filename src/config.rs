@@ -59,15 +59,18 @@ impl Dirs {
     }
 
     /// The meetings: one SQLite file, readable by its owner only.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the daemon (#66) and the command line (#67) will use it"
-        )
-    )]
     pub fn meetings_file(&self) -> PathBuf {
         self.data.join("meetings.db")
+    }
+
+    /// The sound of a meeting not yet written, a folder per meeting.
+    pub fn meetings_sound(&self) -> PathBuf {
+        self.data.join("meetings")
+    }
+
+    /// Kept once the user has said, in a terminal, that the people of their meetings are told.
+    pub fn meeting_told_file(&self) -> PathBuf {
+        self.data.join("meeting-told")
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -82,6 +85,7 @@ pub struct Config {
     pub key: KeyConfig,
     pub output: OutputConfig,
     pub media: MediaConfig,
+    pub meeting: MeetingConfig,
     pub text: TextConfig,
     /// What a dictation does depending on its window, first match wins (see `rules`).
     pub rule: Vec<Rule>,
@@ -107,6 +111,23 @@ pub struct MediaConfig {
     /// Pause the media players that are playing while a dictation runs, and play again the ones
     /// it paused.
     pub pause: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeetingConfig {
+    /// Where the engine of a meeting runs. The model is the one of `[engine]`.
+    pub backend: Backend,
+}
+
+impl Default for MeetingConfig {
+    fn default() -> MeetingConfig {
+        // The GPU is the dictation's: a meeting decodes each piece once, which the CPU keeps up
+        // with (#65).
+        MeetingConfig {
+            backend: Backend::Cpu,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -276,6 +297,16 @@ mod tests {
         assert!(!Config::parse("", &dirs()).unwrap().media.pause);
         let config = Config::parse("[media]\npause = true", &dirs()).unwrap();
         assert!(config.media.pause);
+    }
+
+    #[test]
+    fn a_meeting_is_decoded_on_the_cpu_unless_the_file_says_otherwise() {
+        assert_eq!(
+            Config::parse("", &dirs()).unwrap().meeting.backend,
+            Backend::Cpu
+        );
+        let config = Config::parse("[meeting]\nbackend = \"cuda\"", &dirs()).unwrap();
+        assert_eq!(config.meeting.backend, Backend::Cuda);
     }
 
     #[test]
