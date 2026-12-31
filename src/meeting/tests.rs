@@ -1708,7 +1708,7 @@ fn the_microphone_gone_and_back_what_was_not_heard_is_missed_and_the_other_track
 #[test]
 fn a_short_piece_is_decoded_with_what_was_said_before_on_its_track_and_written_once() {
     let desk = desk(
-        "short",
+        "short-piece",
         Source::default(),
         Source::default(),
         FakeEngine::default(),
