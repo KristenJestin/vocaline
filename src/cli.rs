@@ -93,8 +93,9 @@ usage: vocaline <command>
                                --version, that one, such as 0.2.0-beta.7 or 0.2.0. It checks
                                the package against the sha256 GitHub publishes, then runs
                                `sudo pacman -U` in the terminal, which asks for the
-                               confirmation. Nothing is cut: it refuses while a meeting or a
-                               dictation goes on. The service is started again if it ran
+                               confirmation, and `vocaline setup` for the models it lacks.
+                               Nothing is cut: it refuses while a meeting or a dictation
+                               goes on. The service is started again if it ran
   --version                    print the version and the commit it was built from";
 
 #[derive(Debug, PartialEq)]

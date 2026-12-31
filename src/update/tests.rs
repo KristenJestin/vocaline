@@ -155,11 +155,19 @@ impl Daemon for FakeDaemon {
     }
 }
 
-struct FakeModels(Vec<PathBuf>);
+struct FakeSetup {
+    log: Log,
+    fails: bool,
+}
 
-impl Models for FakeModels {
-    fn missing(&self) -> Vec<PathBuf> {
-        self.0.clone()
+impl Setup for FakeSetup {
+    fn run(&self) -> Result<(), String> {
+        self.log.borrow_mut().push("setup".into());
+        if self.fails {
+            Err("exit status: 1".into())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -170,7 +178,7 @@ struct Rig {
     packages: FakePackages,
     unit: FakeUnit,
     daemon: FakeDaemon,
-    models: FakeModels,
+    setup: FakeSetup,
     terminal: bool,
     scratch: PathBuf,
 }
@@ -210,7 +218,10 @@ impl Rig {
             daemon: FakeDaemon {
                 answers: RefCell::new(vec![Ok(None)]),
             },
-            models: FakeModels(Vec::new()),
+            setup: FakeSetup {
+                log: log.clone(),
+                fails: false,
+            },
             terminal: true,
             scratch: scratch(name),
             log,
@@ -224,7 +235,7 @@ impl Rig {
             packages: &self.packages,
             unit: &self.unit,
             daemon: &self.daemon,
-            models: &self.models,
+            setup: &self.setup,
             terminal: self.terminal,
             scratch: &self.scratch,
         };
@@ -672,7 +683,7 @@ fn the_service_is_started_again_when_it_ran() {
     let (result, out) = rig.run(Request::Same);
     result.unwrap();
     let log = rig.log.borrow();
-    assert_eq!(&log[log.len() - 2..], ["pacman -U", "restart"]);
+    assert_eq!(&log[log.len() - 3..], ["pacman -U", "setup", "restart"]);
     assert!(
         out.contains("done: vocaline 0.2.0-beta.9 is installed"),
         "{out}"
@@ -732,19 +743,24 @@ fn what_is_installed_is_what_was_checked_in_a_folder_nobody_else_can_enter() {
 }
 
 #[test]
-fn the_models_a_version_needs_are_told_after_the_install() {
-    let mut rig = Rig::new("models", "0.2.0beta7-1", BETAS, "v0.1.2");
-    rig.models = FakeModels(vec!["/models/a.gguf".into(), "/models/b.gguf".into()]);
-    let (result, out) = rig.run(Request::Same);
-    result.unwrap();
+fn a_setup_that_fails_is_said_and_the_service_is_started_again_all_the_same() {
+    let mut rig = Rig::new("setup-fails", "0.2.0beta7-1", BETAS, "v0.1.2");
+    rig.setup.fails = true;
+    let (result, _) = rig.run(Request::Same);
+    let error = result.unwrap_err();
     assert!(
-        out.contains("2 file(s) to fetch: run `vocaline setup`"),
-        "{out}"
+        error.contains("0.2.0-beta.9 is installed, but `vocaline setup` failed"),
+        "{error}"
     );
+    assert!(rig.restarted());
+}
 
-    let rig = Rig::new("models-there", "0.2.0beta7-1", BETAS, "v0.1.2");
-    let (_, out) = rig.run(Request::Same);
-    assert!(!out.contains("vocaline setup"), "{out}");
+#[test]
+fn nothing_is_set_up_when_nothing_was_installed() {
+    let mut rig = Rig::new("setup-not-run", "0.2.0beta7-1", BETAS, "v0.1.2");
+    rig.packages.refuses = true;
+    assert!(rig.run(Request::Same).0.is_err());
+    assert!(!rig.log.borrow().iter().any(|line| line == "setup"));
 }
 
 #[test]
