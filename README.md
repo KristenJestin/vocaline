@@ -362,10 +362,11 @@ its input. With `--room`, several people are around the microphone: none of them
 
 `start`, `stop` and `status` take `--json`, and then print one object, times in
 ISO 8601 with their offset; `last` is the number of the last turn written, `behind_s` the seconds
-of sound heard and not yet written; with no meeting going on, `status` prints `{"meeting":null}`:
+of sound heard and not yet written, `keeps_sound` whether the sound stays (see `keep_audio` below);
+with no meeting going on, `status` prints `{"meeting":null}`:
 
 ```json
-{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6}
+{"meeting":12,"title":"Planning","status":"recording","started_at":"2026-12-31T14:00:00+01:00","ended_at":null,"last":44,"behind_s":6,"keeps_sound":false}
 ```
 
 An error is one sentence on the error output and an exit code that is not 0. Only one meeting
@@ -389,7 +390,7 @@ system runs (`vocaline.service`); if it does not run, `start` asks the system to
 - With `[meeting] keep_audio = true`, the whole sound is kept as well, in
   `$XDG_DATA_HOME/vocaline/meeting-audio/<number>/`: `mic.wav` and `computer.wav`, one per track,
   as it was heard (the pauses and what was missed left out), in G.711 µ-law at 16 kHz: about
-  58 MB an hour for each, and any player plays them.
+  58 MB an hour for each, and any player plays them. `meeting delete` removes them with the text.
 - Nothing leaves the machine.
 
 **How it is decoded.** The engine is loaded once for the length of the meeting

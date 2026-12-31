@@ -202,6 +202,8 @@ pub struct Report {
     pub last: i64,
     /// Seconds of sound heard and not yet written.
     pub behind_s: u64,
+    /// The whole sound stays on the disk once the text is written (`[meeting] keep_audio`).
+    pub keeps_sound: bool,
 }
 
 /// The time of `ms` where the machine is, with its offset.
@@ -226,6 +228,7 @@ impl Report {
             ended_at: meeting.ended_at.map(iso),
             last: meeting.last,
             behind_s: (behind + u64::from(SAMPLE_RATE) / 2) / u64::from(SAMPLE_RATE),
+            keeps_sound: meeting.audio_path.is_some(),
         }
     }
 }

@@ -935,7 +935,7 @@ fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
     assert_eq!(
         start,
         format!(
-            r#"{{"meeting":1,"title":"Planning","status":"recording","started_at":"{started}","ended_at":null,"last":0,"behind_s":0}}"#
+            r#"{{"meeting":1,"title":"Planning","status":"recording","started_at":"{started}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false}}"#
         )
     );
     assert!(started.ends_with(":00"), "{started}");
@@ -966,7 +966,7 @@ fn the_json_of_start_stop_and_status_with_and_without_a_meeting() {
     assert_eq!(
         desk.meetings.answer("start"),
         format!(
-            r#"{{"meeting":2,"title":null,"status":"recording","started_at":"{}","ended_at":null,"last":0,"behind_s":0}}"#,
+            r#"{{"meeting":2,"title":null,"status":"recording","started_at":"{}","ended_at":null,"last":0,"behind_s":0,"keeps_sound":false}}"#,
             iso(T0 + 60_000)
         )
     );
