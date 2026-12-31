@@ -98,6 +98,7 @@ mod cut;
 mod echo;
 mod helper;
 mod server;
+mod short;
 mod voices;
 
 pub use announce::{Every, System, VOCALINE};
@@ -978,6 +979,8 @@ impl Meetings {
         let (vocabulary, _) = Vocabulary::load(&shared.places.vocabulary);
         let clean = |text: &str| shared.fillers.drop(&vocabulary.correct(text));
         let mut engine = Loaded::new(Arc::clone(&shared.ports.transcriber));
+        // What was last said on each track, for the short pieces after it.
+        let mut before = [short::Before::default(), short::Before::default()];
         // How the piece in front went so far.
         let mut failed = 0;
         let mut emptied = false;
@@ -1050,7 +1053,7 @@ impl Meetings {
                                 continue;
                             }
                         };
-                        let answer = server.transcribe(&pcm);
+                        let answer = before[piece.track.index()].transcribe(server.as_mut(), &pcm);
                         if self.dead() {
                             return;
                         }

@@ -476,6 +476,9 @@ system runs (`vocaline.service`); if it does not run, `start` asks the system to
   in pieces of at most 11 s closed at a pause; each piece is erased as soon as its text is
   written, and the folder goes with the meeting. Nothing of the sound is left once the meeting
   is written, after a crash too. `meeting-told` beside them remembers that you answered yes.
+- **A short piece** (less than 2 s of speech) is decoded with the last 4 s said before it on its
+  track, held in memory, and only its own words are written: alone, a breath is written `Yeah.` and a
+  short French phrase can come out in English. An English word can still slip into a long sentence.
 - With `[meeting] keep_audio = true`, the whole sound is kept as well, in
   `$XDG_DATA_HOME/vocaline/meeting-audio/<number>/`: `mic.wav` and `computer.wav`, one per track,
   as it was heard (the pauses and what was missed left out), in G.711 µ-law at 16 kHz: about
